@@ -23,6 +23,57 @@ class JavaScriptTest(unittest.TestCase):
  def test_parameter_shadowing_module_function(self):
   r=self.compile_run('import helper;native main{println(helper.text("value"));return 0;}',{'helper':'fn text(text: string): string {let read: string=text;return read;}fn read(): string{return "wrong";}'})
   self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout.strip(),"value")
+ def test_utf8_byte_indices(self):
+  values = ['', 'A\0é한😀', '\ud800Z\udfff', 'x'*63, '한'*64, '한'*65,
+            '한'*63+'ab😀!', 'x'*191+'😀!']
+  source = '''import strings;
+extern fn read(i:int):string;
+native main {
+ for(let n:int=0; n<COUNT; n=n+1) {
+  let s:string=read(n);
+  for(let j:int=-1; j<=196; j=j+1) {
+   println(str_char_at(s,j)); println(s[j]);
+  }
+  println(s[9007199254740993]); println(str_char_at(s,-9223372036854775807));
+ }
+ return 0;
+}'''.replace('COUNT',str(len(values)))
+  bridge = 'const values='+json.dumps(values)+'; globalThis.ForgeNative={read:n=>values[n]};'
+  expected = []
+  for value in values:
+   data = value.encode('utf-16','surrogatepass').decode('utf-16','replace').encode('utf-8')
+   for j in range(-1,197):
+    expected.extend([str(data[j] if 0 <= j < len(data) else -1)]*2)
+   expected.extend(['-1','-1'])
+  for setup in ('', 'TextEncoder.prototype.encodeInto = undefined;'):
+   with self.subTest(setup=setup):
+    result = self.compile_run(source, bridge=setup+bridge)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(result.stdout.splitlines(), expected)
+ def test_byte_index_ffi_coercion(self):
+  source = '''import strings;
+extern fn number(callback:int):int;
+extern fn pointer():ptr;
+extern fn boxed():string;
+extern fn fractional():int;
+fn callback():int { println(str_len("XYZ")); return str_char_at("AB",0); }
+native main {
+ let s:string="é😀";
+ let n:int=number(callback);
+ println(s[n]); println(str_char_at(s,n));
+ let p:ptr=pointer(); println(p[1]);
+ println(str_char_at(boxed(),0));
+ println(s[fractional()]);
+ return 0;
+}'''
+  bridge = '''globalThis.ForgeNative={
+   number:fn=>({valueOf(){fn(); return 1;}}),
+   pointer:()=>[17,42], boxed:()=>new String("é"), fractional:()=>0.5
+  };'''
+  result = self.compile_run(source, bridge=bridge)
+  self.assertEqual(result.stdout.splitlines(), ['3','169','3','169','42','é'])
+  self.assertNotEqual(result.returncode, 0)
+  self.assertIn('TypeError', result.stderr)
  def test_indexed_module_owners_callbacks_and_shadowing(self):
   padding=''.join(f'fn filler_{i}():int{{return {i};}}' for i in range(32))
   helper=padding+'''fn target(x:int):int{return x+1;}
