@@ -1,6 +1,7 @@
 #include "codegen.h"
 #include "mod_registry.h"
 #include "function_index.h"
+#include "local_index.h"
 #include <inttypes.h>
 #include <string.h>
 
@@ -10,8 +11,9 @@ typedef struct {
   ForgeStr module;
   unsigned indent;
   unsigned match_id;
-  ForgeStr locals[1024];
-  size_t local_count;
+  ForgeStr *locals;
+  size_t local_capacity;
+  ForgeLocalIndex local_index;
   ForgeFunctionIndex *module_functions;
 } JS;
 static void expression(JS *g, Expr *e);
@@ -29,16 +31,18 @@ static FnDecl *module_fn(JS *g, ForgeStr module, ForgeStr name) {
     }
   return NULL;
 }
-static int local(JS *g, ForgeStr name_) {
-  for (size_t i = 0; i < g->local_count; i++)
-    if (forge_str_eq(g->locals[i], name_))
-      return 1;
-  return 0;
+static bool local(JS *g, ForgeStr name_) {
+  return forge_local_find(&g->local_index, g->locals, g->local_index.count,
+                          sizeof(*g->locals), name_) != SIZE_MAX;
 }
 static void add_local(JS *g, ForgeStr name_) {
-  if (g->local_count == 1024)
-    forge_die("JavaScript function exceeds 1024 local bindings");
-  g->locals[g->local_count++] = name_;
+  /* Only source module functions can require a different emitted name. */
+  if (!g->prog->module_count) return;
+  size_t count = g->local_index.count;
+  g->locals = forge_array_reserve(g->locals, count, &g->local_capacity,
+                                  sizeof(*g->locals), 16);
+  g->locals[count] = name_;
+  forge_local_push(&g->local_index, name_);
 }
 static void name(FILE *out, ForgeStr value) {
   fprintf(out, "fr_%.*s", (int)value.len, value.data);
@@ -133,7 +137,7 @@ static void expression(JS *g, Expr *e) {
     quote(g->out, e->as.string_val);
     break;
   case EXPR_IDENT:
-    if (!local(g, e->as.ident) && g->module.len &&
+    if (g->module.len && !local(g, e->as.ident) &&
         module_fn(g, g->module, e->as.ident))
       module_name(g->out, g->module, e->as.ident);
     else
@@ -173,7 +177,7 @@ static void expression(JS *g, Expr *e) {
         exit(1);
       }
       fprintf(g->out, "__forge.%s", standard);
-    } else if (!local(g, fn) && g->module.len &&
+    } else if (g->module.len && !local(g, fn) &&
                module_fn(g, g->module, fn))
       module_name(g->out, g->module, fn);
     else
@@ -216,11 +220,11 @@ static void expression(JS *g, Expr *e) {
   }
 }
 static void block(JS *g, Block *b) {
-  size_t saved_locals = g->local_count;
+  size_t saved_locals = g->local_index.count;
   fputs("{\n", g->out);
   g->indent++;
   statements(g, b ? b->first : NULL);
-  g->local_count = saved_locals;
+  forge_local_truncate(&g->local_index, saved_locals);
   g->indent--;
   pad(g);
   fputc('}', g->out);
@@ -287,7 +291,7 @@ static void statements(JS *g, Stmt *s) {
       fputc('\n', g->out);
       break;
     case STMT_FOR: {
-      size_t saved_locals = g->local_count;
+      size_t saved_locals = g->local_index.count;
       fputs("for (", g->out);
       inline_stmt(g, s->as.for_stmt.init);
       fputc(';', g->out);
@@ -296,7 +300,7 @@ static void statements(JS *g, Stmt *s) {
       inline_stmt(g, s->as.for_stmt.step);
       fputs(") ", g->out);
       block(g, s->as.for_stmt.body);
-      g->local_count = saved_locals;
+      forge_local_truncate(&g->local_index, saved_locals);
       fputc('\n', g->out);
       break;
     }
@@ -344,7 +348,7 @@ static void statements(JS *g, Stmt *s) {
   }
 }
 static void function(JS *g, FnDecl *fn) {
-  g->local_count = 0;
+  forge_local_truncate(&g->local_index, 0);
   for (Param *p = fn->params; p; p = p->next)
     add_local(g, p->name);
   fputs("function ", g->out);
@@ -516,7 +520,7 @@ void codegen_emit_js(Program *prog, FILE *out) {
       function(&g, &prog->modules[i].functions[j]);
   }
   g.module = forge_str("");
-  g.local_count=0;
+  forge_local_truncate(&g.local_index, 0);
   for (size_t i = 0; i < prog->native_count; i++)
     if (forge_str_eq(prog->natives[i].name, forge_str("main"))) {
       fputs("function __forge_main() ", out);
@@ -526,4 +530,6 @@ void codegen_emit_js(Program *prog, FILE *out) {
   for (size_t i = 0; i < prog->module_count; i++)
     forge_function_index_free(&g.module_functions[i]);
   free(g.module_functions);
+  forge_local_free(&g.local_index);
+  free(g.locals);
 }

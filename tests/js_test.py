@@ -33,6 +33,25 @@ fn callback(x:int):int{return target(x);}fn call_callback():int{return js_invoke
 native main{println(helper.run());println(helper.echo("shadow"));println(helper.call_callback());println(peer.target("peer"));println(target("global"));return 0;}'''
   r=self.compile_run(source,{'helper':helper,'peer':peer},'globalThis.ForgeNative={js_invoke:fn=>fn(41n)};')
   self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,'42\nshadow\n42\npeer\nglobal\n')
+ def test_large_module_function_restores_shadowed_callback(self):
+  first = ''.join(f'let v{i}:int={i};\n' for i in range(64))
+  probes = 'sum = sum + increment(v0);\n' * 8
+  rest = ''.join(f'let v{i}:int={i};\n' for i in range(64, 1025))
+  helper = '''extern fn invoke(callback:int):int;
+fn increment(x:int):int { return x+1; }
+fn run():int {
+ let sum:int=0;
+''' + first + probes + rest + '''
+ { let increment:int=v1024; println(increment); }
+ for(let increment:int=1; increment<3; increment=increment+1) {
+   sum=sum+increment;
+ }
+ return sum+invoke(increment);
+}'''
+  result = self.compile_run('import helper; native main { println(helper.run()); return 0; }',
+                            {'helper': helper}, 'globalThis.ForgeNative={invoke:f=>f(40n)};')
+  self.assertEqual(result.returncode, 0, result.stderr)
+  self.assertEqual(result.stdout, '1024\n52\n')
  def test_scoped_views_and_builder_bytes(self):
   r=self.compile_run('import strings;native main{let v: int=str_view("한글😀");println(str_view_len(v));println(str_view_at(v,0));println(str_view_at(v,9));println(str_view_at(v,-1));let b: int=str_builder();str_builder_append(b,"한글");let first: string=str_builder_finish(b);str_builder_char(b,240);str_builder_char(b,159);str_builder_char(b,152);str_builder_char(b,128);println(str_builder_finish(b));println(first);println(str_builder_char(b,0));println(str_builder_char(b,256));str_reset_arena();println(str_view_len(v));let next: int=str_builder();str_builder_append(next,"reset");println(str_builder_finish(next));return 0;}')
   self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout.splitlines(),['10','237','128','-1','한글😀','한글','0','0','0','reset'])
