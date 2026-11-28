@@ -20,6 +20,102 @@ class JavaScriptTest(unittest.TestCase):
  def test_mixed_float_and_strings(self):
   r=self.compile_run('import strings; native main {println(1.5+2);println(str_len("한글"));println(str_char_at("한글",0));println(str_char_at("a",9));println(str_sub("한글",3,3));return 0;}')
   self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout.splitlines(),['3.5','6','237','-1','글'])
+ def test_substring_utf8_ranges(self):
+  values = ['', 'ab\0~\x7f', 'X'*64, 'Y'*65, 'A\0é한😀', 'x\ufeff\ufeffZ', '\ud800X\udfff',
+            'a'*63+'한😀', '한'*64, '한'*65, '한'*65+'tail', 'x'*189+'😀Z', 'é']
+  groups = []
+  expected = []
+  for value in values:
+   data = value.encode('utf-16', 'surrogatepass').decode('utf-16', 'replace').encode('utf-8')
+   offsets = set(range(-1, len(data)+2))
+   if len(data) > 32:
+    offsets = {-1, 0, 1, 2, 3, 4, 15, 16, 17, 31, 32, 33, 62, 63, 64, 65,
+               *range(len(data)-9, len(data)+2)}
+   if len(data) >= 188:
+    offsets.update(range(188, 194))
+   offsets.update((1 << 200, 1 << 1100))
+   bounds = sorted(offsets)
+   groups.append([value, list(map(str, bounds))])
+   for start in bounds:
+    for size in bounds:
+     if start < 0 or size < 0:
+      expected.append(None)
+      continue
+     try:
+      expected.append(data[start:start+size].decode('utf-8-sig'))
+     except UnicodeDecodeError:
+      expected.append({'error': 'TypeError'})
+  source = '''import strings;
+extern fn check_ranges(callback:int):int;
+fn sub(s:string, start:int, size:int):string { return str_sub(s,start,size); }
+native main { check_ranges(sub); return 0; }
+'''
+  bridge = 'const groups='+json.dumps(groups)+';\n'+'''globalThis.ForgeNative={
+   check_ranges(sub) {
+    for (const [value, bounds] of groups) {
+     for (const start of bounds) for (const size of bounds) {
+      let result;
+      try { result=sub(value, BigInt(start), BigInt(size)); }
+      catch (error) { result={error:error.name}; }
+      console.log(JSON.stringify(result));
+     }
+    }
+    return 0n;
+   }
+  };'''
+  for setup in ('', 'TextEncoder.prototype.encodeInto = undefined;'):
+   with self.subTest(setup=setup):
+    result = self.compile_run(source, bridge=setup+bridge)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual([json.loads(line) for line in result.stdout.splitlines()], expected)
+ def test_substring_ffi_coercion(self):
+  source = '''import strings;
+extern fn check_coercions(callback:int):int;
+fn sub(s:string, start:int, size:int):string { return str_sub(s,start,size); }
+native main { check_coercions(sub); return 0; }
+'''
+  bridge = '''globalThis.ForgeNative={check_coercions(sub) {
+   const log=[];
+   function observe(name, value, effect) {
+    return {[Symbol.toPrimitive](hint) {
+     log.push(name+'/'+hint);
+     if (effect) effect(hint);
+     return value;
+    }};
+   }
+   function run(...args) {
+    let value;
+    try { value=sub(...args); } catch (error) { value={error:error.name}; }
+    console.log(JSON.stringify([value, log.splice(0)]));
+   }
+   const s=observe('s','abcde');
+   const a=observe('a',1n, hint=>{
+    if (hint==='default') log.push(sub('X한Y',1n,3n));
+   });
+   const n=observe('n',2n);
+   run(s,a,n);
+   run(s,-1n,n);
+   run(s,a,-1n);
+   run(observe('s','',()=>{throw new RangeError();}),a,n);
+   run(s,observe('a',1n,()=>{throw new SyntaxError();}),n);
+   run(s,a,observe('n',2n,hint=>{if (hint==='default') throw new URIError();}));
+   run(new String('abcde'),1.5,1.5);
+   run('abcde',1n,2);
+   run('abcde',new String('1'),new String('2'));
+   run('abcde',NaN,2);
+   run('abcde',0,Infinity);
+   return 0n;
+  }};'''
+  result = self.compile_run(source, bridge=bridge)
+  self.assertEqual(result.returncode, 0, result.stderr)
+  prefix = ['a/number','n/number','s/string','a/number','a/default','한','n/default']
+  expected = [
+   ['bc',prefix], [None,[]], [None,['a/number']],
+   [{'error':'RangeError'},prefix[:3]], [{'error':'SyntaxError'},prefix[:1]],
+   [{'error':'URIError'},prefix], ['bc',[]], [{'error':'TypeError'},[]],
+   ['bcde',[]], ['',[]], ['abcde',[]],
+  ]
+  self.assertEqual([json.loads(line) for line in result.stdout.splitlines()], expected)
  def test_parameter_shadowing_module_function(self):
   r=self.compile_run('import helper;native main{println(helper.text("value"));return 0;}',{'helper':'fn text(text: string): string {let read: string=text;return read;}fn read(): string{return "wrong";}'})
   self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout.strip(),"value")
