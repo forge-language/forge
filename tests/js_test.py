@@ -20,6 +20,45 @@ class JavaScriptTest(unittest.TestCase):
  def test_mixed_float_and_strings(self):
   r=self.compile_run('import strings; native main {println(1.5+2);println(str_len("한글"));println(str_char_at("한글",0));println(str_char_at("a",9));println(str_sub("한글",3,3));return 0;}')
   self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout.splitlines(),['3.5','6','237','-1','글'])
+ def test_substring_long_scratch_boundaries(self):
+  # An astral scalar can straddle the last byte of an eligible request.
+  groups = [
+   (196604, '😀Z', [(196604, 1), (196604, 2), (196604, 3), (196604, 4),
+                    (196605, 3), (196608, 9)]),
+   (196599, '\ufeffZ\0é', [(196599, 4), (196598, 7), (196603, 3)]),
+   (262144, '😀', [(262144, 4), (262144, 3), (262145, 3), (262148, 99)]),
+   # Reuse a grown buffer with fewer written bytes than the requested end.
+   (67, 'é', [(67, 200), (69, 200), (68, 200)]),
+  ]
+  expected = []
+  for repeat, tail, ranges in groups:
+   data = ('a' * repeat + tail).encode('utf-8')
+   for start, length in ranges:
+    try:
+     expected.append(data[start:start+length].decode('utf-8-sig'))
+    except UnicodeDecodeError:
+     expected.append({'error': 'TypeError'})
+  source = '''import strings;
+extern fn check(callback:int):int;
+fn sub(s:string, a:int, n:int):string { return str_sub(s,a,n); }
+native main { check(sub); return 0; }'''
+  bridge = 'const groups='+json.dumps(groups)+';\n'+'''globalThis.ForgeNative={check(sub) {
+   for (const [repeat, tail, ranges] of groups) {
+    const value='a'.repeat(repeat)+tail;
+    for (const [a,n] of ranges) {
+     let result;
+     try { result=sub(value,BigInt(a),BigInt(n)); }
+     catch (error) { result={error:error.name}; }
+     console.log(JSON.stringify(result));
+    }
+   }
+   return 0n;
+  }};'''
+  for setup in ('', 'TextEncoder.prototype.encodeInto = undefined;'):
+   with self.subTest(setup=setup):
+    result = self.compile_run(source, bridge=setup+bridge)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual([json.loads(line) for line in result.stdout.splitlines()], expected)
  def test_substring_utf8_ranges(self):
   values = ['', 'ab\0~\x7f', 'X'*64, 'Y'*65, 'A\0é한😀', 'x\ufeff\ufeffZ', '\ud800X\udfff',
             'a'*63+'한😀', '한'*64, '한'*65, '한'*65+'tail', 'x'*189+'😀Z', 'é']
