@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import pathlib,subprocess,tempfile,unittest,sys
+import json
 FORGE=pathlib.Path(sys.argv.pop(1)).resolve()
 class JavaScriptTest(unittest.TestCase):
  def compile_run(self,source,modules=None,bridge=''):
@@ -75,6 +76,51 @@ println(show("parameter"));{let TEXT:int=9;println(TEXT);}println(TEXT);return 0
  def test_view_builder_nul_terminated_ffi(self):
   r=self.compile_run('import strings;import helper;native main{let s: string=helper.read();let v: int=str_view(s);println(str_view_len(v));println(str_view_sub(v,0,9223372036854775807));println(str_view_matches(v,0,s));println(str_view_matches(v,1,"suffix"));let b: int=str_builder();str_builder_append_view(b,v,0,9223372036854775807);println(str_builder_finish(b));return 0;}',{'helper':'extern fn js_read(): string;fn read(): string{return js_read();}'},'globalThis.ForgeNative={js_read:()=>"a"+String.fromCharCode(0)+"suffix"};')
   self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout.splitlines(),['1','a','1','0','a'])
+ def test_string_lengths_and_builder_appends(self):
+  values = ['', 'a'*63, 'b'*64, 'c'*65, 'x'*62+'😀', 'y'*63+'한',
+            '한'*64, 'A\0é😀', '\0ignored', 'é한😀', '\ud800Z\udfff']
+  bridge = 'const values='+json.dumps(values)+'; globalThis.ForgeNative={read:i=>values[i]};'
+  source = '''import strings;
+extern fn read(i:int):string;
+native main {
+ let b:int=str_builder_with_capacity(1);
+ for(let i:int=0; i<COUNT; i=i+1) {
+  let s:string=read(i);
+  println(str_len(s));
+  println(str_builder_append(b,s)==b);
+ }
+ println(str_builder_finish(b));
+ return 0;
+}'''.replace('COUNT',str(len(values)))
+  expected = []
+  chunks = []
+  for value in values:
+   # TextEncoder replaces each unpaired surrogate with U+FFFD.
+   text = value.encode('utf-16', 'surrogatepass').decode('utf-16', 'replace')
+   expected.extend([str(len(text.encode('utf-8'))), '1'])
+   chunks.append(text.partition('\0')[0])
+  for setup in ('', 'TextEncoder.prototype.encodeInto = undefined;'):
+   with self.subTest(setup=setup):
+    result = self.compile_run(source, bridge=setup+bridge)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(result.stdout.splitlines(), expected+[''.join(chunks)])
+ def test_string_ffi_coercion_before_invalid_builder(self):
+  source = '''import strings;
+extern fn read():string;
+native main {
+ let s:string=read();
+ println(str_len(s));
+ println(str_builder_append(0,s));
+ return 0;
+}'''
+  bridge = '''globalThis.ForgeNative={read:()=>({
+   toString(){console.log("coerced"); return "é";},
+   indexOf(){throw new Error("observed invalid-builder input");}
+  })};'''
+  result = self.compile_run(source, bridge=bridge)
+  self.assertNotEqual(result.returncode, 0)
+  self.assertEqual(result.stdout, 'coerced\n2\n')
+  self.assertIn('Error: observed invalid-builder input', result.stderr)
  def test_mixed_utf8_prefixes_and_encoder_fallback(self):
   source = r'''import strings;
 native main {
