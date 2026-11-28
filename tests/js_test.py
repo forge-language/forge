@@ -74,6 +74,43 @@ native main {
   self.assertEqual(result.stdout.splitlines(), ['3','169','3','169','42','é'])
   self.assertNotEqual(result.returncode, 0)
   self.assertIn('TypeError', result.stderr)
+ def test_byte_indices_across_loop_scopes(self):
+  source = '''import strings;
+extern fn text(i:int):string;
+fn read_last(s:string, depth:int):int {
+ while(s[191]>0) {
+  if(depth>0) { println(read_last(text(1),0)); }
+  return str_char_at(s,191);
+ }
+ return -1;
+}
+native main {
+ let s:string=text(0);
+ while(s[191]>0) {
+  for(let i:int=0; i<2; i=i+1) {
+   println(s[191]);
+   { let s:string=text(1); println(str_char_at(s,191)); }
+   println(s[191]);
+   s=text(1);
+  }
+  s=text(2);
+  println(s[1]); println(s[3]); println(s[191]);
+  break;
+ }
+ for(let i:int=0; i<2; i=i+1) {
+  s=text(i);
+  println(read_last(s,1)); println(s[191]);
+ }
+ return 0;
+}'''
+  bridge = r'''const prefix='a'.repeat(190);
+Object.defineProperty(Object.prototype, 'text', {value:prefix+'é', writable:true, configurable:true});
+globalThis.ForgeNative={text:i=>[prefix+'é',prefix+'è','\ud800'][i]};'''
+  result = self.compile_run(source, bridge=bridge)
+  self.assertEqual(result.returncode, 0, result.stderr)
+  self.assertEqual(result.stdout.splitlines(),
+                   ['169','168','169', '168','168','168', '191','-1','-1',
+                    '168','169','169', '168','168','168'])
  def test_indexed_module_owners_callbacks_and_shadowing(self):
   padding=''.join(f'fn filler_{i}():int{{return {i};}}' for i in range(32))
   helper=padding+'''fn target(x:int):int{return x+1;}

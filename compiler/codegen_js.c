@@ -11,6 +11,7 @@ typedef struct {
   ForgeStr module;
   unsigned indent;
   unsigned match_id;
+  enum { OUTSIDE_LOOP, LOOP_NO_INDEX, LOOP_HAS_INDEX } loop_index;
   ForgeStr *locals;
   size_t local_capacity;
   ForgeLocalIndex local_index;
@@ -66,14 +67,21 @@ static void quote(FILE *out, ForgeStr value) {
   }
   fputc('"', out);
 }
-static void arguments(JS *g, Expr **args, size_t count) {
+static void arguments(JS *g, Expr **args, size_t count, bool with_cache) {
   fputc('(', g->out);
+  if (with_cache) fputs("__byteCache||(__byteCache={text:null,data:null})", g->out);
   for (size_t i = 0; i < count; i++) {
-    if (i)
+    if (i || with_cache)
       fputc(',', g->out);
     expression(g, args[i]);
   }
   fputc(')', g->out);
+}
+static void index_call(JS *g, Expr **args, size_t count) {
+  bool in_loop = g->loop_index != OUTSIDE_LOOP;
+  if (in_loop) g->loop_index = LOOP_HAS_INDEX;
+  fputs(in_loop ? "__forge.loopIndex" : "__forge.index", g->out);
+  arguments(g, args, count, in_loop);
 }
 static int supported_standard(const char *name_) {
   static const char *supported[] = {"fr_str_len",
@@ -169,6 +177,10 @@ static void expression(JS *g, Expr *e) {
     if (forge_str_eq(fn, forge_str("println")))
       fputs("__forge.println", g->out);
     else if (standard) {
+      if (!strcmp(standard, "fr_str_char_at")) {
+        index_call(g, e->as.call.args, e->as.call.arg_count);
+        break;
+      }
       if (!supported_standard(standard)) {
         fprintf(
             stderr,
@@ -182,7 +194,7 @@ static void expression(JS *g, Expr *e) {
       module_name(g->out, g->module, fn);
     else
       name(g->out, fn);
-    arguments(g, e->as.call.args, e->as.call.arg_count);
+    arguments(g, e->as.call.args, e->as.call.arg_count, false);
     break;
   }
   case EXPR_QUAL_CALL:
@@ -192,15 +204,13 @@ static void expression(JS *g, Expr *e) {
       exit(1);
     }
     module_name(g->out, e->as.qual_call.module, e->as.qual_call.name);
-    arguments(g, e->as.qual_call.args, e->as.qual_call.arg_count);
+    arguments(g, e->as.qual_call.args, e->as.qual_call.arg_count, false);
     break;
-  case EXPR_INDEX:
-    fputs("__forge.index(", g->out);
-    expression(g, e->as.index.base);
-    fputc(',', g->out);
-    expression(g, e->as.index.index);
-    fputc(')', g->out);
+  case EXPR_INDEX: {
+    Expr *args[] = {e->as.index.base, e->as.index.index};
+    index_call(g, args, 2);
     break;
+  }
   case EXPR_FIELD:
     if (e->as.field.base->kind == EXPR_IDENT &&
         !local(g, e->as.field.base->as.ident) &&
@@ -256,6 +266,9 @@ static void inline_stmt(JS *g, Stmt *s) {
 }
 static void statements(JS *g, Stmt *s) {
   for (; s; s = s->next) {
+    bool outer_loop = g->loop_index == OUTSIDE_LOOP &&
+                      (s->kind == STMT_WHILE || s->kind == STMT_FOR);
+    if (outer_loop) g->loop_index = LOOP_NO_INDEX;
     pad(g);
     switch (s->kind) {
     case STMT_LET:
@@ -345,6 +358,15 @@ static void statements(JS *g, Stmt *s) {
       forge_die("process, coroutine and await statements are unavailable in "
                 "JavaScript backend");
     }
+    if (outer_loop) {
+      if (g->loop_index == LOOP_HAS_INDEX) {
+        // JS hoists the declaration. Clear the borrowed key and its bytes on
+        // loop exit; a return discards the whole activation instead.
+        pad(g);
+        fputs("var __byteCache = null;\n", g->out);
+      }
+      g->loop_index = OUTSIDE_LOOP;
+    }
   }
 }
 static void function(JS *g, FnDecl *fn) {
@@ -432,6 +454,16 @@ void codegen_emit_js(Program *prog, FILE *out) {
       "  }\n"
       "  const b=bytes(s),j=Number(n);\n"
       "  return j<0||j>=b.length?-1n:BigInt(b[j]);};\n"
+      // Keep one encoding per active outer loop. Only retain a key after a
+      // read beyond the scratch prefix, with at most 192 KiB of encoded data.
+      "const loopIndex=(cache,s,n)=>{\n"
+      "  if(typeof s!=='string'||typeof n!=='bigint'||s.length<=64||s.length>65536)return index(s,n);\n"
+      "  const j=Number(n);\n"
+      "  if(cache.text!==s){\n"
+      "    if(j<189||j>=3*s.length)return index(s,n);\n"
+      "    cache.data=bytes(s);cache.text=s;\n"
+      "  }\n"
+      "  return j<0||j>=cache.data.length?-1n:BigInt(cache.data[j]);};\n"
       "const handles=new Map();let next=1n;const store=v=>{const h=next++;handles.set(h,v);return h;};\n"
       "const view=h=>handles.get(h),builder=h=>{const b=handles.get(h);return b&&b.kind==='builder'?b:null;};\n"
       "const reserve=(b,n)=>{if(n<=b.data.length)return;let cap=Math.max(64,b.data.length);while(cap<n)cap*=2;const d=new Uint8Array(cap);d.set(b.data.subarray(0,b.len));b.data=d;};\n"
@@ -441,7 +473,7 @@ void codegen_emit_js(Program *prog, FILE *out) {
       "b==='string'?a+b:arithmetic(a,b,'add'),sub:(a,b)=>arithmetic(a,b,'sub'),"
       "mul:(a,b)=>arithmetic(a,b,'mul'),div:(a,b)=>arithmetic(a,b,'div'),mod:("
       "a,b)=>arithmetic(a,b,'mod'),eq,ne:(a,b)=>!eq(a,b),lt:(a,b)=>a<b,le:(a,b)"
-      "=>a<=b,gt:(a,b)=>a>b,ge:(a,b)=>a>=b,index,println:(...v)=>console.log(v."
+      "=>a<=b,gt:(a,b)=>a>b,ge:(a,b)=>a>=b,index,loopIndex,println:(...v)=>console.log(v."
       "map(x=>typeof x==='boolean'?(x?'1':'0'):String(x)).join('')),\n"
       "fr_str_len:s=>{const n=shortString(s)?encodePrefix(s):-1;return i(n<0?bytes(s).length:n);},\n"
       "fr_str_concat:(a,b)=>a+b,fr_str_eq:(a,"
