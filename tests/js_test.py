@@ -327,6 +327,33 @@ native main {
     result = self.compile_run(source, bridge=setup+bridge)
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(result.stdout.splitlines(), expected+[''.join(chunks)])
+ def test_medium_utf8_lengths_and_substring_scratch(self) -> None:
+  source = '''import strings;
+extern fn verify(length:int, slice:int):int;
+fn size(s:string):int { return str_len(s); }
+fn part(s:string, start:int, count:int):string { return str_sub(s,start,count); }
+native main { verify(size,part); return 0; }'''
+  bridge = r'''const assert=require('node:assert/strict');
+globalThis.ForgeNative={verify(size,part){
+ const text='a'.repeat(9000)+'😀Z';
+ const dense='界'.repeat(2729)+'\ud800';
+ assert.equal(size(dense),8190n);
+ assert.equal(size(dense+'界'),8193n);
+ const tail=part(text,8999n,6n);
+ assert.equal(size('a'.repeat(65)+'\0é😀'),72n);
+ assert.equal(part('x'.repeat(65),190n,9n),'');
+ assert.equal(tail,'a😀Z');
+ let coercions=0;
+ const ffi={get length(){throw Error('read FFI length');},
+            toString(){coercions++;return dense;}};
+ assert.equal(size(ffi),8190n);
+ assert.equal(coercions,1);
+ return 0n;
+}};'''
+  for setup in ('', 'TextEncoder.prototype.encodeInto=undefined;'):
+   with self.subTest(setup=setup):
+    result = self.compile_run(source, bridge=setup+bridge)
+    self.assertEqual(result.returncode, 0, result.stderr)
  def test_string_ffi_coercion_before_invalid_builder(self):
   source = '''import strings;
 extern fn read():string;
