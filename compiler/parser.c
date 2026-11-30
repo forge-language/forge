@@ -6,21 +6,20 @@ _Static_assert(sizeof(int) == sizeof(int32_t), "Forge message tags require 32-bi
 
 typedef struct {
     Lexer *lx;
-    SourceFile *source;
     int expr_depth;
     int stmt_depth;
 } Parser;
 
 static SourceSpan token_span(Parser *p, Token t) {
-    return (SourceSpan){p->source, t.start, t.end};
+    return (SourceSpan){p->lx->source, t.start, t.end};
 }
 static SourceSpan parsed_span(Parser *p, Token start) {
-    return (SourceSpan){p->source, start.start, p->lx->last.end};
+    return (SourceSpan){p->lx->source, start.start, p->lx->last.end};
 }
 static void parser_error(Parser *p, const char *msg) {
     Token t = lexer_peek(p->lx);
     char legacy[512];
-    snprintf(legacy, sizeof(legacy), "forge: parse error at %d:%d: %s", t.line, t.col, msg);
+    snprintf(legacy, sizeof(legacy), "forge: parse error at %zu:%zu: %s", t.line, t.col, msg);
     forge_source_diagnostic(token_span(p,t), "parse", msg, legacy);
     exit(1);
 }
@@ -397,6 +396,21 @@ static Stmt *parsed_let(Parser *p, Token name, bool mut, bool owned, ForgeType t
     s->focus = token_span(p,name); s->span = parsed_span(p,name); return s;
 }
 
+/* "borrow" remains an identifier in calls, declarations and assignments. */
+static Stmt *parse_borrow_let(Parser *p, Token prefix) {
+    if (!forge_str_eq(token_str(prefix), forge_str("borrow")) || !lexer_match(p->lx, TOK_KW_LET))
+        return NULL;
+    Token name = lexer_peek(p->lx);
+    expect(p, TOK_IDENT);
+    ForgeType ty = forge_type_string();
+    if (lexer_match(p->lx, TOK_COLON)) ty = parse_type(p);
+    expect(p, TOK_EQ);
+    Expr *init = parse_expr(p);
+    Stmt *s = parsed_let(p, name, false, false, ty, init);
+    s->as.let.borrowed_ = true;
+    return s;
+}
+
 static Stmt *parse_stmt_inner(Parser *p);
 static Stmt *parse_stmt(Parser *p) {
     if (++p->stmt_depth > FORGE_MAX_STMT_DEPTH)
@@ -522,7 +536,8 @@ static Stmt *parse_stmt_inner(Parser *p) {
         } else if (lexer_peek(p->lx).kind == TOK_IDENT) {
             Token name = lexer_peek(p->lx);
             lexer_next(p->lx);
-            init = parse_assign(p, name);
+            init = parse_borrow_let(p, name);
+            if (!init) init = parse_assign(p, name);
         }
         expect(p, TOK_SEMI);
         Expr *cond = parse_expr(p);
@@ -587,6 +602,11 @@ static Stmt *parse_stmt_inner(Parser *p) {
     if (lexer_peek(p->lx).kind == TOK_IDENT) {
         Lexer saved = *p->lx;
         Token name = lexer_next(p->lx);
+        Stmt *loan = parse_borrow_let(p, name);
+        if (loan) {
+            expect(p, TOK_SEMI);
+            return loan;
+        }
         TokenKind next = lexer_peek(p->lx).kind;
         if (next == TOK_EQ || next == TOK_PLUSEQ || next == TOK_MINUSEQ ||
             next == TOK_STAREQ || next == TOK_SLASHEQ || next == TOK_PERCENTEQ) {
@@ -680,6 +700,7 @@ static ProcessDecl parse_process(Parser *p) {
             coros = forge_array_reserve(coros, coro_count, &coro_cap, sizeof(*coros), 4);
             coros[coro_count++] = parse_coroutine(p);
         } else if (lexer_match(p->lx, TOK_KW_ON)) {
+            if (proc.has_receive) parser_error(p, "duplicate receive handler");
             expect(p, TOK_KW_RECEIVE);
             expect(p, TOK_LPAREN);
             Token param = lexer_peek(p->lx);
@@ -689,6 +710,7 @@ static ProcessDecl parse_process(Parser *p) {
             expect(p, TOK_RPAREN);
             proc.has_receive = true;
             proc.receive_param.name = token_str(param);
+            proc.receive_param.span = token_span(p, param);
             proc.receive_param.type = ty;
             proc.on_receive = parse_block(p);
         } else {
@@ -774,7 +796,7 @@ static StructDecl parse_struct(Parser *p) {
     expect(p, TOK_IDENT);
     expect(p, TOK_LBRACE);
 
-    StructDecl sd = { token_str(name), NULL };
+    StructDecl sd = { .name = token_str(name) };
     Field *tail = NULL;
     while (lexer_peek(p->lx).kind != TOK_RBRACE) {
         Token field_name = lexer_peek(p->lx);
@@ -839,7 +861,8 @@ Program parse_program_named(Lexer *lx, const char *path) {
     source->path = forge_strdup(forge_str(path ? path : "<input>"));
     if (!source->path) forge_die("out of memory");
     source->text = lx->src; source->length = lx->len;
-    Parser p = { .lx = lx, .source = source };
+    lx->source = source;
+    Parser p = { .lx = lx };
     Program prog = {0};
     prog.source_files = malloc(sizeof(*prog.source_files));
     if (!prog.source_files) forge_die("out of memory");
@@ -913,6 +936,7 @@ Program parse_program_named(Lexer *lx, const char *path) {
             parser_error(&p, "expected top-level declaration");
         }
     }
+    lx->source = NULL;
     return prog;
 }
 

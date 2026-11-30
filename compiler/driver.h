@@ -26,4 +26,7 @@ int forge_driver_compile_program(Program *prog, const char *output_path, const F
 int forge_driver_compile_library(Program *prog, const char *output_a, const char *output_h,
                                const ForgeDriverConfig *cfg);
 
+int forge_write_outputs(Program *prog, const char *output, const char *header,
+                        bool emit_js, const ForgeDriverConfig *cfg);
+
 #endif

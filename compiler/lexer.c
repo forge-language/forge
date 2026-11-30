@@ -16,6 +16,12 @@ static Token make_token(Lexer *lx, TokenKind kind, ForgeStr lexeme) {
   return t;
 }
 
+[[noreturn]] static void lexer_error(Lexer *lx, const char *message, const char *legacy) {
+    SourceSpan span = {lx->source, lx->token_start, lx->pos};
+    forge_source_diagnostic(span, "lex", message, legacy);
+    exit(1);
+}
+
 static void skip_ws(Lexer *lx) {
     while (lx->pos < lx->len) {
         char c = lx->src[lx->pos];
@@ -71,6 +77,7 @@ static TokenKind keyword_kind(ForgeStr s) {
 
 void lexer_init(Lexer *lx, const char *src, size_t len) {
     lx->src = src;
+    lx->source = NULL;
     lx->pos = 0;
     lx->len = len;
     lx->line = 1;
@@ -82,7 +89,7 @@ void lexer_init(Lexer *lx, const char *src, size_t len) {
 
 static Token read_number(Lexer *lx) {
     size_t start = lx->pos;
-    int col = lx->col;
+    size_t col = lx->col;
     bool is_float = false;
     while (lx->pos < lx->len && isdigit((unsigned char)lx->src[lx->pos])) {
         lx->pos++;
@@ -106,10 +113,12 @@ static Token read_number(Lexer *lx) {
     errno = 0;
     if (is_float) t.float_val = strtod(buf, NULL);
     else t.int_val = strtoll(buf, NULL, 10);
+    bool out_of_range = errno == ERANGE || (is_float && !isfinite(t.float_val));
     free(buf);
-    if (errno == ERANGE || (is_float && !isfinite(t.float_val))) {
-        fprintf(stderr, "forge:%d:%d: numeric literal out of range\n", t.line, t.col);
-        exit(1);
+    if (out_of_range) {
+        char legacy[128];
+        snprintf(legacy, sizeof(legacy), "forge:%zu:%zu: numeric literal out of range", t.line, t.col);
+        lexer_error(lx, "numeric literal out of range", legacy);
     }
     return t;
 }
@@ -132,15 +141,14 @@ static char decode_escape(char c) {
 }
 
 static Token read_string(Lexer *lx) {
-    int line = lx->line, col = lx->col;
+    size_t line = lx->line, col = lx->col;
     lx->pos++;
     lx->col++;
     size_t start = lx->pos;
     while (lx->pos < lx->len && lx->src[lx->pos] != '"') {
         if (lx->src[lx->pos] == '\\' && lx->pos + 1 < lx->len) {
-            lx->pos += 2;
-            lx->col += 2;
-            continue;
+            lx->pos++;
+            lx->col++;
         }
         if (lx->src[lx->pos] == '\n') {
             lx->line++;
@@ -150,7 +158,7 @@ static Token read_string(Lexer *lx) {
         }
         lx->pos++;
     }
-    if (lx->pos >= lx->len) forge_die("unterminated string");
+    if (lx->pos >= lx->len) lexer_error(lx, "unterminated string", "forge: fatal: unterminated string");
     size_t raw_len = lx->pos - start;
     /* Always copy the decoded bytes into memory owned by the AST. Consumers
      * (codegen) re-escape on emit, so keeping "\n" verbatim here would produce
@@ -181,7 +189,7 @@ static Token read_string(Lexer *lx) {
 
 static Token read_ident(Lexer *lx) {
     size_t start = lx->pos;
-    int line = lx->line, col = lx->col;
+    size_t line = lx->line, col = lx->col;
     while (lx->pos < lx->len && is_ident(lx->src[lx->pos])) {
         lx->pos++;
         lx->col++;
@@ -200,7 +208,7 @@ static Token lexer_next_raw(Lexer *lx) {
     if (lx->pos >= lx->len) return make_token(lx, TOK_EOF, forge_str(""));
 
     char c = lx->src[lx->pos];
-    int line = lx->line, col = lx->col;
+    size_t line = lx->line, col = lx->col;
 
     if (isdigit((unsigned char)c)) return read_number(lx);
     if (is_ident_start(c)) return read_ident(lx);
@@ -297,8 +305,16 @@ static Token lexer_next_raw(Lexer *lx) {
     default:
         break;
     }
-    fprintf(stderr, "forge: unexpected character '%c' at %d:%d\n", c, line, col);
-    exit(1);
+    const char *start = lx->src + lx->token_start;
+    size_t width = forge_utf8_width(start, lx->len - lx->token_start);
+    lx->pos = lx->token_start + width;
+    char message[64], legacy[160];
+    if (width > 1 || ((unsigned char)c >= 32 && (unsigned char)c < 127))
+        snprintf(message, sizeof(message), "unexpected character '%.*s'", (int)width, start);
+    else
+        snprintf(message, sizeof(message), "unexpected byte 0x%02X", (unsigned)(unsigned char)c);
+    snprintf(legacy, sizeof(legacy), "forge: %s at %zu:%zu", message, line, col);
+    lexer_error(lx, message, legacy);
 }
 
 Token lexer_next(Lexer *lx) {

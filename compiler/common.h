@@ -26,6 +26,7 @@ static inline bool forge_str_eq(ForgeStr a, ForgeStr b) {
 }
 
 static inline char *forge_strdup(ForgeStr s) {
+    if (s.len == SIZE_MAX) return NULL;
     char *out = (char *)malloc(s.len + 1);
     if (!out) return NULL;
     memcpy(out, s.data, s.len);
@@ -47,6 +48,7 @@ static inline void *forge_array_reserve(void *items, size_t count, size_t *capac
     if (count >= maximum) forge_die("too many array elements");
     size_t next = *capacity ? *capacity : initial_capacity;
     if (next <= count) next = next <= maximum / 2 ? next * 2 : maximum;
+    if (next <= count) next = count + 1;
     if (next > maximum) next = maximum;
     void *grown = realloc(items, next * item_size);
     if (!grown) forge_die("out of memory growing array");

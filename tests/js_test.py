@@ -16,9 +16,55 @@ class JavaScriptTest(unittest.TestCase):
  def test_callbacks_and_forward_calls(self):
   r=self.compile_run('import helper;native main { helper.start(helper.callback);return 0; }',{'helper':'extern fn js_start(callback: int): int;fn start(callback: int): int{return js_start(callback);}fn callback(value: int): int{println(value);return value;} '},'globalThis.ForgeNative={js_start:fn=>fn(7n)};')
   self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout.strip(),'7')
+ def test_distinct_module_symbols_and_quoted_path_basename(self):
+  long_name='quarterly_'*30+'result'
+  modules={'user':'fn profile_total():int{return 11;}',
+           'user_profile':'fn total():int{return 27;}'+f'fn {long_name}(total:int):int{{return total()+total;}}',
+           'month-end notes':'const PERIOD=2;fn score():int{return PERIOD;}fn read():int{return score();}'}
+  result=self.compile_run('import user;import user_profile;import "month-end notes.fg";'
+                          f'native main{{println(user.profile_total()+user_profile.{long_name}(2)+PERIOD);}}',
+                          modules)
+  self.assertEqual(result.returncode,0,result.stderr)
+  self.assertEqual(result.stdout,'42\n')
+ def test_literal_unicode_line_separators(self):
+  with tempfile.TemporaryDirectory() as d:
+   text='café\u2028끝\u2029'
+   source=pathlib.Path(d)/'sample.fg'
+   source.write_text(f'native main{{println("{text}");}}')
+   js=source.with_suffix('.js')
+   result=subprocess.run([FORGE,source,'--emit-js','-o',js],capture_output=True,text=True)
+   self.assertEqual(result.returncode,0,result.stderr)
+   self.assertIn(r'\u2028끝\u2029',js.read_text())
+   result=subprocess.run(['node',js],capture_output=True,text=True)
+   self.assertEqual(result.returncode,0,result.stderr)
+   self.assertEqual(result.stdout,text+'\n')
+ def test_owned_string_moves_and_shadowed_initializers(self):
+  r=self.compile_run('''native main {
+    own let s="before";let alias:string=s;
+    {println(s);own let s=move(s);own let dest=move s;println(dest);}
+    s="next";for(own let s=move s;1;s="unused"){println(s);break;}
+    println(alias);s="after";println(s);
+  }''')
+  self.assertEqual(r.returncode,0,r.stderr)
+  self.assertEqual(r.stdout.splitlines(),['before','before','next','before','after'])
  def test_mixed_float_and_strings(self):
   r=self.compile_run('import strings; native main {println(1.5+2);println(str_len("한글"));println(str_char_at("한글",0));println(str_char_at("a",9));println(str_sub("한글",3,3));return 0;}')
   self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout.splitlines(),['3.5','6','237','-1','글'])
+ def test_null_string_and_pointer_indexing(self):
+  result = self.compile_run('''import strings;
+extern fn missing():string;
+extern fn words():ptr;
+extern fn text():string;
+const MISSING_BYTE=missing()[0];
+native main {
+ println(missing()[0]);println(str_char_at(missing(),0));println(words()[1]);
+ let s:string=text();println(str_len(s));println(s[1]);println(s[2]);println(s[3]);
+ println(MISSING_BYTE);
+}''', bridge='''globalThis.ForgeNative={
+ missing:()=>null, words:()=>[11n,22n], text:()=>"a"+String.fromCharCode(0)+"é"
+};''')
+  self.assertEqual(result.returncode, 0, result.stderr)
+  self.assertEqual(result.stdout.splitlines(), ['-1','-1','22','4','0','195','169','-1'])
  def test_declared_floats_convert_integer_and_boolean_values(self) -> None:
   result = self.compile_run('''import math;
 fn half(x: float): float {return x/2;}
@@ -56,6 +102,15 @@ js_invoke:fn=>{if(fn(5n)!==2.5)throw new Error('float callback argument is not c
 };''')
   self.assertEqual(result.returncode, 0, result.stderr)
   self.assertEqual(result.stdout.splitlines(), ['1', '1'])
+ def test_lexical_shared_borrows(self):
+  result=self.compile_run('''import strings;native main{
+    own let s="ab";
+    {borrow let v=s;borrow let also=v;println(str_len(also));}
+    for(borrow let s=s;s[0]==97;){println(s);break;}
+    s="changed";println(s);
+  }''')
+  self.assertEqual(result.returncode,0,result.stderr)
+  self.assertEqual(result.stdout.splitlines(),['2','ab','changed'])
  def test_parameter_shadowing_module_function(self):
   r=self.compile_run('import helper;native main{println(helper.text("value"));return 0;}',{'helper':'fn text(text: string): string {let read: string=text;return read;}fn read(): string{return "wrong";}'})
   self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout.strip(),"value")

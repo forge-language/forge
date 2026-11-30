@@ -27,7 +27,8 @@ def wrap(value):
 
 class ArithmeticTests(unittest.TestCase):
     def execute(self, source, expected='', failure=False, bridge='', js_bridge='', js=True,
-                library_bridge=None, modules=None, extra_c_flags=(), c_suffix='', require_c=None):
+                library_bridge=None, modules=None, extra_c_flags=(), c_suffix='', require_c=None,
+                native=True):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             fg, c, binary = [work / name for name in ('test.fg', 'test.c', 'test')]
@@ -48,7 +49,7 @@ class ArithmeticTests(unittest.TestCase):
                 extra = work / 'bridge.c'
                 extra.write_text(bridge + (library_bridge or ''))
                 extras.append(str(extra))
-            for opt in ('-O0', '-O3'):
+            for opt in (('-O0', '-O3') if native else ()):
                 with self.subTest(optimization=opt):
                     result = subprocess.run([
                         config.cc, '-std=gnu11', opt, '-g', '-fsanitize=undefined',
@@ -715,6 +716,42 @@ spawn work(1);}'''
 
     def test_bool_promotion_and_short_circuit(self):
         self.execute('fn invalid():int{return 1/0;} native main {let yes:bool=true;let no:bool=false;println(yes+yes);println(5-no);println(yes*7);if(no && invalid()){return 1;}if(yes || invalid()){println(1);}return 0;}', '2\n5\n7\n1\n')
+
+    def test_folded_negative_zero_in_native_constant(self):
+        self.execute('''extern fn negative_zero(x:float):int;
+const ZERO = 0.0 * (1.0 - 2.0);
+native main {println(negative_zero(ZERO)); return 0;}''', '1\n',
+                     bridge='#include <math.h>\n#include <stdint.h>\n'
+                            'int64_t negative_zero(double x){return x == 0.0 && signbit(x);}',
+                     js_bridge='globalThis.ForgeNative={negative_zero:x=>Object.is(x,-0)?1n:0n};')
+
+    def test_enum_increment_crosses_int64_boundary(self):
+        self.execute('''enum Boundary { High=9223372036854775807; Low; Next; }
+native main {return 0;}''',
+                     c_suffix='''_Static_assert(Boundary_High == INT64_MAX, "enum max");
+_Static_assert(Boundary_Low == INT64_MIN, "enum min");
+_Static_assert(Boundary_Next == INT64_MIN + 1, "enum next");''')
+
+    def test_math_integer_arguments(self):
+        self.execute('''import math; import strings;
+native main {
+ println(pow_i(true,3)); println(pow_i(2,false)); println(str_from_int(abs_i(true)));
+ println(pow_i(-3,3)); println(abs_i(-17)); return 0;
+}''', '1\n1\n1\n-27\n17\n')
+
+    def test_javascript_wrapping_math(self):
+        lines = []
+        expected = []
+        for n in (MIN, MIN + 1, -1, 0, 1, MAX):
+            lines.append(f'println(abs_i({literal(n)}));')
+            expected.append(wrap(abs(n)))
+        for a, b in ((0, 0), (0, -1), (-2, 3), (2, 63), (2, 64), (MIN, 2), (3, 40), (-3, 41), (3, MAX)):
+            lines.append(f'println(pow_i({literal(a)},{literal(b)}));')
+            expected.append(0 if b < 0 else wrap(pow(a, b, 1 << 64)))
+        # Native overflow cases live with forge-stdlib, including sanitizer runs.
+        # This compiler's SDK can still be assembled from the older published pin.
+        self.execute('import math; native main {' + ''.join(lines) + 'return 0;}',
+                     ''.join(f'{n}\n' for n in expected), native=False)
 
     def test_suspended_coroutine_arithmetic(self):
         self.execute('process main {coroutine work(){let x:int=9223372036854775807;yield;x+=1;println(x);x=x*-1;println(x);yield;println(x/2);}spawn work();}', f'{MIN}\n{MIN}\n{MIN//2}\n', js=False)

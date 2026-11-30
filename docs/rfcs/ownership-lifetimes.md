@@ -6,7 +6,24 @@ Status: **Draft / Proposed**, 2026-10-17. Owner: Forge maintainers (decision own
 
 Forge's current owned-string check is a binding-consumption check, not a general allocation ownership or lifetime system. Preserve the existing copying string-send boundary, consumption on rejected delivery, unsupported general `move`, and legacy raw C ABI. Add internal resource/loan/effect metadata only after maintainer approval of the rules below. Do not infer exclusivity, `restrict`, zero-copy transfer, or complete safety from `own let`.
 
-`LANGUAGE_SPEC.md` currently describes owned heap strings and general move too broadly. `compiler/semantic.c:expression` rejects `EXPR_MOVE`; `statement:STMT_SEND` accepts send-move only for an initialized, named `own` string and clears that binding's initialized state. Ordinary send accepts integer/bool/opaque values rather than strings. `compiler/codegen.c:emit_owned_send_helper` emits `__forge_send_owned_string`: clone bytes with `fr_own_clone`, abort on clone failure for a non-null source, clear the source binding, then call `fr_send_move`. An `own` literal or arena string is therefore not proof of heap allocation. Existing aliases remain valid until their original backing region expires.
+Native stage0 supports a local transfer when the entire initializer of another
+owned string declaration is `move source`. The source and destination refer to
+the same bytes before and after transfer. The JavaScript backend supports the
+same local binding transition for its string values. The compiler clears the source slot
+and rejects later reads until reassignment. Existing aliases retain their
+original lifetime. Other move expressions still require a general ownership
+result type. Send-move accepts an initialized, named owned string and clones
+its bytes with `fr_own_clone`. Clone failure for a non-null source aborts.
+On success the compiler clears the source and passes the independent payload to
+`fr_send_move`. Ordinary send accepts integer, bool, or opaque values.
+
+Native stage0 also accepts an explicit whole-binding move into a same-type
+owned record declaration. Eligible layouts contain only scalars, strings and
+nested declared value records. The checker permits scalar/string field reads,
+rejects implicit whole-record copies and extracting subrecords, and tracks the
+source across control flow. The C backend assigns a typed zero initializer to
+the source. The transfer preserves existing string backing and integer handle
+bits, with no new allocation, handle lifetime inference, or cleanup effect.
 
 ## Current resource transitions (native stage0)
 
@@ -22,12 +39,19 @@ These are source-grounded implementation facts, not new safety guarantees. Runti
 | Mailbox payload | `fr_own_clone` uses malloc; C callers must supply compatible heap payload | Queue after successful `fr_send`; receiver after pop; runtime frees on rejection | `fr_send` returns 1 on enqueue, 0 on null destination/full mailbox; consumes payload in both cases | Payload aliases cannot be used after consumption; independent original Forge string aliases can |
 | Resource handle | API-specific factory (e.g. process, mutex, file); integer/pointer ABI is a representation | API-specific caller or scheduler registration; not inferred from integer | No generic checked transfer; copying numeric bits does not transfer cleanup responsibility | Live, correct-kind, non-forged handle and API synchronization are caller obligations today |
 
+The opt-in `borrow let view = owner;` form creates a lexical shared loan for
+strings in stage0 native and JS. A nested reborrow keeps the original lender.
+The checker tracks binding positions, permits immediate reads, and rejects
+storage, move, suspension, and calls with unproven effects during the loan.
+It releases a loan at scope exit. Nonlexical last use, external allocation
+provenance, mutable loans, and function effect summaries remain proposed.
+
 The runtime `ownership.c:fr_own_take` separately clears a `char **` without copying. Its existence does not make general Forge move supported. `fr_send_move` returns void and discards `fr_send`'s delivery result. After `fr_try_recv`/`fr_recv` removes a message, the recipient must release its owned payload, normally through `fr_msg_free_payload`; process destruction frees only messages still queued. Passing stack, literal, arena, already-freed, or incompatible allocator storage directly as a non-null `fr_send` payload violates the C boundary contract.
 
 | Event | Current lifetime/cleanup effect | Proposed checked rule (not implemented) |
 | --- | --- | --- |
 | Scope exit / early return | No general destructor insertion for arbitrary `own` or handle locals | Release supported live owned resources exactly once in reverse initialization order; exclude borrowed, moved, released, and uninitialized slots |
-| Branch join / loop back edge | `semantic.c:snapshot`, `restore`, `flow_block`, `statement` conservatively track initialized bindings | Binding-ID CFG join must preserve any reachable moved/released path; no read/resend unless reinitialized; early exits and repeated iterations need explicit cases |
+| Branch join / loop back edge | Stage0 joins initialized bindings separately at fallthrough, break, and continue. A reachable back edge checks owned reads that depend on the value at loop entry. | Extend these binding-level checks to released resources and partially moved places when those operations are defined. |
 | Assignment / shadowing | Reassignment can initialize consumed binding; nested bindings are distinct | Cleanup old owned resource before overwrite only under approved resource effect; distinguish field partial moves (unsupported) and shadowed bindings |
 | Yield / await | Coroutine state survives suspension; no general loan/worker-eligibility proof | Preserve loans only if owner survives, address stays stable, and migration/shared-access constraints hold |
 | Function return | String pointer return has no general region proof | Returned loan must name a surviving argument/owner region; reject escape from local owner |
@@ -66,7 +90,7 @@ native main {
 }
 ```
 
-Expected native stdout: `arena payload` followed by newline, exit 0. Replacing `println(alias)` with `println(text)` must be rejected as use of moved owned value. A general `move(text)` expression is unsupported; no general move result type or ownership transfer is introduced here.
+Expected native stdout: `arena payload` followed by newline, exit 0. Replacing `println(alias)` with `println(text)` must be rejected as use of moved owned value. Inserting `own let next = move text;` before the send transfers the binding locally. The send must then consume `next`.
 
 Builder snapshots remain unchanged after further append, before arena reset:
 
@@ -93,7 +117,7 @@ Future accepted/rejected cases are specified as behavior, not invented executabl
 | Decision | Recommendation | Alternative / unresolved detail |
 | --- | --- | --- |
 | Send cost and rejection | Preserve clone, clear binding, consume payload on rejection | Recoverable delivery status/retry requires a new API; do not return the freed payload |
-| General move and new borrow syntax | Keep general move unsupported; begin with internal loan metadata | Explicit public borrow/reference spelling and lifetime annotation syntax remain undecided |
+| General moves and reference types | Stage0 has string declaration moves and lexical shared string borrows. | General move result types, mutable references, and lifetime annotations remain undecided. |
 | Raw FFI / `unsafe` | Preserve legacy ABI with explicit excluded guarantees; additive checked facade | Keyword, warning level, migration period, and opaque-call restrictions require acceptance |
 | Cleanup | Supported owner-specific reverse initialization cleanup proposal, no generic user destructors/unwind | Scope/overwrite/cancellation ordering and resource set need approval plus counters and fault injection |
 | Failure-use | Manifest must-use effects; explicit handling of success/sentinel | Warning versus error, compatibility period, explicit discard spelling, and send-result exposure remain undecided |

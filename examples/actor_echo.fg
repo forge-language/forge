@@ -1,0 +1,24 @@
+import strings;
+
+process main {
+    coroutine listen() {
+        own let reply = recv_string();
+        { borrow let text = reply; println(text); }
+    }
+
+    spawn listen();
+    own let request = "hello";
+    send process_id(echo), Text, move request;
+}
+
+process echo {
+    coroutine respond() {
+        own let incoming = recv_string();
+        own let message = move incoming;
+        yield;
+        own let reply = str_concat("echo: ", message);
+        send process_id(main), Text, move reply;
+    }
+
+    spawn respond();
+}

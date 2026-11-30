@@ -27,7 +27,7 @@ const ForgeStdFn *forge_std_function(ForgeStr name, ForgeStr *imports, size_t im
 const char *forge_std_header(ForgeStr module);
 int forge_import_is_stdlib(ForgeStr name);
 void forge_lib_mangle(char *out, size_t cap, ForgeStr lib, ForgeStr fn);
-void forge_mod_mangle(char *out, size_t cap, ForgeStr mod, ForgeStr fn);
+void forge_emit_module_symbol(FILE *out, ForgeStr mod, ForgeStr fn);
 int forge_import_is_file_module(Program *prog, ForgeStr name);
 
 #endif

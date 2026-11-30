@@ -31,17 +31,12 @@ static FnDecl *module_fn(JS *g, ForgeStr module, ForgeStr name) {
     }
   return NULL;
 }
-static int local(JS *g, ForgeStr name_) {
-  for (size_t i = 0; i < g->local_count; i++)
-    if (forge_str_eq(g->locals[i], name_))
-      return 1;
-  return 0;
-}
-static ForgeTypeKind local_type(JS *g, ForgeStr name_) {
-  for (size_t i = g->local_count; i > 0; i--)
+/* One-based slot. Zero denotes a global. */
+static size_t local(JS *g, ForgeStr name_) {
+  for (size_t i = g->local_count; i; --i)
     if (forge_str_eq(g->locals[i - 1], name_))
-      return g->local_types[i - 1];
-  return TY_VOID;
+      return i;
+  return 0;
 }
 static void add_local(JS *g, ForgeStr name_, ForgeTypeKind type) {
   if (g->local_count == 1024)
@@ -59,10 +54,11 @@ static void converted_expression(JS *g, Expr *e, ForgeTypeKind type) {
 static void name(FILE *out, ForgeStr value) {
   fprintf(out, "fr_%.*s", (int)value.len, value.data);
 }
-static void module_name(FILE *out, ForgeStr module, ForgeStr value) {
-  char symbol[256];
-  forge_mod_mangle(symbol, sizeof(symbol), module, value);
-  fputs(symbol, out);
+static void value_name(JS *g, ForgeStr value, size_t slot) {
+  if (slot)
+    fprintf(g->out, "__v%zu", slot);
+  else
+    name(g->out, value);
 }
 static void quote(FILE *out, ForgeStr value) {
   fputc('"', out);
@@ -71,6 +67,11 @@ static void quote(FILE *out, ForgeStr value) {
     if (c == '"' || c == '\\') {
       fputc('\\', out);
       fputc(c, out);
+    } else if (c == 0xe2 && value.len - i >= 3 &&
+               (unsigned char)value.data[i + 1] == 0x80 &&
+               ((unsigned char)value.data[i + 2] == 0xa8 || (unsigned char)value.data[i + 2] == 0xa9)) {
+      fputs((unsigned char)value.data[i + 2] == 0xa8 ? "\\u2028" : "\\u2029", out);
+      i += 2;
     } else if (c < 32)
       fprintf(out, "\\u%04x", c);
     else
@@ -148,13 +149,15 @@ static void expression(JS *g, Expr *e) {
   case EXPR_STRING:
     quote(g->out, e->as.string_val);
     break;
-  case EXPR_IDENT:
-    if (!local(g, e->as.ident) && g->module.len &&
+  case EXPR_IDENT: {
+    size_t slot = local(g, e->as.ident);
+    if (!slot && g->module.len &&
         module_fn(g, g->module, e->as.ident))
-      module_name(g->out, g->module, e->as.ident);
+      forge_emit_module_symbol(g->out, g->module, e->as.ident);
     else
-      name(g->out, e->as.ident);
+      value_name(g, e->as.ident, slot);
     break;
+  }
   case EXPR_BINARY: {
     BinOp op = e->as.binary.op;
     if (op == BIN_AND || op == BIN_OR) {
@@ -189,9 +192,8 @@ static void expression(JS *g, Expr *e) {
         exit(1);
       }
       fprintf(g->out, "__forge.%s", standard);
-    } else if (!local(g, fn) && g->module.len &&
-               module_fn(g, g->module, fn))
-      module_name(g->out, g->module, fn);
+    } else if (g->module.len && module_fn(g, g->module, fn))
+      forge_emit_module_symbol(g->out, g->module, fn);
     else
       name(g->out, fn);
     arguments(g, e->as.call.args, e->as.call.arg_count);
@@ -203,7 +205,7 @@ static void expression(JS *g, Expr *e) {
                       "qualified calls\n");
       exit(1);
     }
-    module_name(g->out, e->as.qual_call.module, e->as.qual_call.name);
+    forge_emit_module_symbol(g->out, e->as.qual_call.module, e->as.qual_call.name);
     arguments(g, e->as.qual_call.args, e->as.qual_call.arg_count);
     break;
   case EXPR_INDEX:
@@ -211,13 +213,15 @@ static void expression(JS *g, Expr *e) {
     expression(g, e->as.index.base);
     fputc(',', g->out);
     expression(g, e->as.index.index);
+    if (e->as.index.base_kind == TY_PTR)
+      fputs(",true", g->out);
     fputc(')', g->out);
     break;
   case EXPR_FIELD:
     if (e->as.field.base->kind == EXPR_IDENT &&
         !local(g, e->as.field.base->as.ident) &&
         module_fn(g, e->as.field.base->as.ident, e->as.field.field))
-      module_name(g->out, e->as.field.base->as.ident, e->as.field.field);
+      forge_emit_module_symbol(g->out, e->as.field.base->as.ident, e->as.field.field);
     else {
       expression(g, e->as.field.base);
       fputc('[', g->out);
@@ -225,10 +229,19 @@ static void expression(JS *g, Expr *e) {
       fputc(']', g->out);
     }
     break;
-  case EXPR_MOVE:
+  case EXPR_MOVE: {
+    Expr *source = e->as.move_expr;
+    if (!source || source->kind != EXPR_IDENT) forge_die("invalid ownership move");
+    size_t slot = local(g, source->as.ident);
+    fputs("__forge.take(", g->out);
+    value_name(g, source->as.ident, slot);
+    fputc(',', g->out);
+    value_name(g, source->as.ident, slot);
+    fputs("=undefined)", g->out);
+    break;
+  }
   case EXPR_RECV:
-    forge_die("ownership moves and coroutine receive are unavailable in "
-              "JavaScript backend");
+    forge_die("coroutine receive is unavailable in JavaScript backend");
   }
 }
 static void block(JS *g, Block *b) {
@@ -245,10 +258,8 @@ static void inline_stmt(JS *g, Stmt *s) {
   if (!s)
     return;
   if (s->kind == STMT_LET) {
-    if (s->as.let.owned_)
-      forge_die("owned native resources are unavailable in JavaScript backend");
     fputs("let ", g->out);
-    name(g->out, s->as.let.name);
+    value_name(g, s->as.let.name, g->local_count + 1);
     fputc('=', g->out);
     if (s->as.let.init)
       converted_expression(g, s->as.let.init, s->as.let.type.kind);
@@ -260,10 +271,11 @@ static void inline_stmt(JS *g, Stmt *s) {
             g->out);
     add_local(g, s->as.let.name, s->as.let.type.kind);
   } else if (s->kind == STMT_ASSIGN) {
-    name(g->out, s->as.assign.name);
+    size_t slot = local(g, s->as.assign.name);
+    value_name(g, s->as.assign.name, slot);
     fputc('=', g->out);
     converted_expression(g, s->as.assign.value,
-                         local_type(g, s->as.assign.name));
+                         slot ? g->local_types[slot - 1] : TY_VOID);
   } else
     forge_die("unsupported for-loop statement in JavaScript backend");
 }
@@ -367,14 +379,15 @@ static void function(JS *g, FnDecl *fn) {
     add_local(g, p->name, p->type.kind);
   fputs("function ", g->out);
   if (g->module.len)
-    module_name(g->out, g->module, fn->name);
+    forge_emit_module_symbol(g->out, g->module, fn->name);
   else
     name(g->out, fn->name);
   fputc('(', g->out);
-  for (Param *p = fn->params; p; p = p->next) {
+  size_t slot = 1;
+  for (Param *p = fn->params; p; p = p->next, ++slot) {
     if (p != fn->params)
       fputc(',', g->out);
-    name(g->out, p->name);
+    value_name(g, p->name, slot);
   }
   fputs(") ", g->out);
   if (fn->is_extern) {
@@ -386,12 +399,13 @@ static void function(JS *g, FnDecl *fn) {
     if (fn->ret_type.kind == TY_FLOAT)
       fputs("Number(", g->out);
     fputs("f(", g->out);
-    for (Param *p = fn->params; p; p = p->next) {
+    slot = 1;
+    for (Param *p = fn->params; p; p = p->next, ++slot) {
       if (p != fn->params)
         fputc(',', g->out);
       if (p->type.kind == TY_FLOAT)
         fputs("Number(", g->out);
-      name(g->out, p->name);
+      value_name(g, p->name, slot);
       if (p->type.kind == TY_FLOAT)
         fputc(')', g->out);
     }
@@ -402,12 +416,13 @@ static void function(JS *g, FnDecl *fn) {
   } else {
     fputs("{\n", g->out);
     g->indent++;
-    for (Param *p = fn->params; p; p = p->next)
+    slot = 1;
+    for (Param *p = fn->params; p; p = p->next, ++slot)
       if (p->type.kind == TY_FLOAT) {
         pad(g);
-        name(g->out, p->name);
+        value_name(g, p->name, slot);
         fputs("=Number(", g->out);
-        name(g->out, p->name);
+        value_name(g, p->name, slot);
         fputs(");\n", g->out);
       }
     statements(g, fn->body.first);
@@ -443,16 +458,17 @@ void codegen_emit_js(Program *prog, FILE *out) {
       "TextDecoder('utf-8',{fatal:true}).decode(b);\n"
       "const eq=(a,b)=>{a=numeric(a);b=numeric(b);return typeof "
       "a==='number'&&typeof b==='bigint'||typeof a==='bigint'&&typeof "
-      "b==='number'?Number(a)===Number(b):a===b;},index=(s,n)=>{if(typeof "
-      "s!=='string')return s[Number(n)];const b=bytes(s),j=Number(n);return "
-      "j<0||j>=b.length?-1n:BigInt(b[j]);},i=v=>BigInt(v);\n"
+      "b==='number'?Number(a)===Number(b):a===b;},i=v=>BigInt(v);\n"
+      "const charAt=(s,n)=>{if(s==null)return -1n;const b=bytes(s),j=Number(n);"
+      "return j<0||j>=b.length?-1n:BigInt(b[j]);};\n"
+      "const index=(s,n,ptr)=>typeof s==='string'||(s==null&&!ptr)?charAt(s,n):s[Number(n)];\n"
       "const cbytes=s=>{s=s==null?'':s;const end=s.indexOf(String.fromCharCode(0));return bytes(end<0?s:s.slice(0,end));};\n"
       "const handles=new Map();let next=1n;const store=v=>{const h=next++;handles.set(h,v);return h;};\n"
       "const view=h=>handles.get(h),builder=h=>{const b=handles.get(h);return b&&b.kind==='builder'?b:null;};\n"
       "const reserve=(b,n)=>{if(n<=b.data.length)return;let cap=Math.max(64,b.data.length);while(cap<n)cap*=2;const d=new Uint8Array(cap);d.set(b.data.subarray(0,b.len));b.data=d;};\n"
       "const range=(v,a,n)=>{if(!v||v.kind!=='view'||a<0n||n<0n)return null;const size=BigInt(v.data.length),from=a<size?a:size,left=size-from;return [Number(from),Number(n<left?n:left)];};\n"
       "const appendBytes=(h,d)=>{const b=builder(h);if(!b)return 0n;reserve(b,b.len+d.length);b.data.set(d,b.len);b.len+=d.length;return h;};\n"
-      "return {add:(a,b)=>typeof a==='string'&&typeof "
+      "return {take:value=>value,add:(a,b)=>typeof a==='string'&&typeof "
       "b==='string'?a+b:arithmetic(a,b,'add'),sub:(a,b)=>arithmetic(a,b,'sub'),"
       "mul:(a,b)=>arithmetic(a,b,'mul'),div:(a,b)=>arithmetic(a,b,'div'),mod:("
       "a,b)=>arithmetic(a,b,'mod'),eq,ne:(a,b)=>!eq(a,b),lt:(a,b)=>a<b,le:(a,b)"
@@ -461,7 +477,7 @@ void codegen_emit_js(Program *prog, FILE *out) {
       "fr_str_len:s=>i(bytes(s).length),fr_str_concat:(a,b)=>a+b,fr_str_eq:(a,"
       "b)=>i(a===b),fr_str_sub:(s,a,n)=>{if(a<0n||n<0n)return null;return "
       "decode(bytes(s).slice(Number(a),Number(a+n)));},fr_str_contains:(s,x)=>"
-      "i(s.includes(x)),fr_str_trim:s=>s.trim(),fr_str_char_at:index,fr_str_"
+      "i(s.includes(x)),fr_str_trim:s=>s.trim(),fr_str_char_at:charAt,fr_str_"
       "append:(s,c)=>{if(c<0n||c>127n)throw new RangeError('JavaScript strings "
       "require valid UTF-8');return "
       "s+String.fromCharCode(Number(c));},fr_str_append_str:(s,t)=>s+t,fr_str_"
@@ -479,8 +495,8 @@ void codegen_emit_js(Program *prog, FILE *out) {
       "fr_str_builder_char:(h,c)=>{const b=builder(h);if(!b||c<=0n||c>255n)return 0n;reserve(b,b.len+1);b.data[b.len++]=Number(c);return h;},\n"
       "fr_str_builder_finish:h=>{const b=builder(h);return b?decode(b.data.subarray(0,b.len)):null;},"
       "fr_str_builder_finish_take:h=>{const b=builder(h);if(!b)return null;const s=decode(b.data.subarray(0,b.len));b.data=new Uint8Array(0);b.len=0;return s;},\n"
-      "fr_abs_i:x=>x<0n?-x:x,fr_abs_f:x=>Math.abs(Number(x)),fr_min_i:(a,b)=>a<b?a:b,fr_max_"
-      "i:(a,b)=>a>b?a:b,fr_clamp_i:(x,a,b)=>x<a?a:x>b?b:x,fr_pow_i:(a,b)=>{if("
+      "fr_abs_i:x=>{x=numeric(x);return x<0n?wrap(-x):x;},fr_abs_f:x=>Math.abs(Number(x)),fr_min_i:(a,b)=>a<b?a:b,fr_max_"
+      "i:(a,b)=>a>b?a:b,fr_clamp_i:(x,a,b)=>x<a?a:x>b?b:x,fr_pow_i:(a,b)=>{a=numeric(a);b=numeric(b);if("
       "b<0n)return 0n;let "
       "r=1n;while(b>0n){if(b&1n)r=wrap(r*a);a=wrap(a*a);b>>=1n;}return "
       "r;},fr_time_now_ms:()=>i(Date.now()),\n"

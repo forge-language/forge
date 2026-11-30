@@ -1,4 +1,5 @@
 #include "codegen.h"
+#include "coro_recv.h"
 #include "mod_registry.h"
 #include "local_index.h"
 #include <limits.h>
@@ -27,12 +28,20 @@ typedef struct {
     size_t cap; /* power of two, 0 when empty */
 } CgMap;
 
+typedef struct { bool visiting, ready; size_t strings; } CaptureShape;
+
+typedef struct {
+    const ForgeType *type;
+    size_t parent; /* One-based index of the previous visible declaration. */
+    bool in_frame;
+} CoroSlot;
+
 typedef struct {
     FILE *out;
     int indent;
     Program *prog;
     const char *state_prefix;
-    struct ForgeLocal { ForgeStr name; ForgeType type; } *locals;
+    struct ForgeLocal { ForgeStr name; ForgeType type; size_t coro_slot; } *locals;
     size_t local_count;
     size_t local_cap;
     ForgeLocalIndex local_index;
@@ -40,15 +49,20 @@ typedef struct {
     size_t import_count;
     CgMap fn_map;      /* (module, name) -> FnDecl*  */
     CgMap const_map;   /* ("", name)      -> ConstDecl* */
-    ForgeStr *moved_locals;
-    size_t moved_count;
-    size_t moved_cap;
+    CgMap capture_structs; /* Built on first aggregate capture. */
+    size_t move_temp;
+    char private_prefix[sizeof(size_t) * CHAR_BIT + 24];
+    const char *module_prefix;
+    CaptureShape *capture_shapes;
+    bool capture_helper_emitted;
     ForgeStr current_module;
     int depth;            /* current AST recursion depth */
     int label_seq;        /* generator for unique generated C labels */
     int continue_label;   /* >0: `continue` must jump to __forge_cont_N */
-    Stmt **hoisted;       /* coroutine lets already initialised in the spawn stub */
-    size_t hoisted_count;
+    size_t process_index, next_coro_slot;
+    const CoroSlot *coro_slots;
+    int resume_step;
+    Expr *received;
     bool prove_loop_increments; /* plain native/library functions only */
     size_t loop_scan_left;      /* fail closed when nested scans exhaust it */
     Stmt *safe_increment;       /* one guard-dominated assignment, never ADD globally */
@@ -74,14 +88,13 @@ static void cg_enter(Codegen *cg) {
 
 static void cg_leave(Codegen *cg) { cg->depth--; }
 
-/* Reset the per-function bookkeeping. `moved_locals` in particular is
- * append-only within a function; leaking it into the next function would make
- * every later use of a same-named local look like a use-after-move. */
 static void cg_begin_function(Codegen *cg) {
     forge_local_truncate(&cg->local_index, 0);
     cg->local_count = 0;
-    cg->moved_count = 0;
     cg->continue_label = 0;
+    cg->next_coro_slot = 0;
+    cg->resume_step = 0;
+    cg->received = NULL;
     cg->depth = 0;
     cg->prove_loop_increments = false;
     cg->loop_scan_left = CG_LOOP_SCAN_BUDGET;
@@ -164,24 +177,11 @@ static FnDecl *lookup_module_fn(Codegen *cg, ForgeStr module, ForgeStr name) {
     return (FnDecl *)cg_map_get(&cg->fn_map, module, name);
 }
 
-static void cg_mark_moved(Codegen *cg, ForgeStr name) {
-    for (size_t i = 0; i < cg->moved_count; i++) {
-        if (forge_str_eq(cg->moved_locals[i], name)) return;
-    }
-    cg->moved_locals = forge_array_reserve(cg->moved_locals, cg->moved_count,
-        &cg->moved_cap, sizeof(*cg->moved_locals), 8);
-    cg->moved_locals[cg->moved_count++] = name;
-}
-
-static int cg_is_moved(Codegen *cg, ForgeStr name) {
-    for (size_t i = 0; i < cg->moved_count; i++) {
-        if (forge_str_eq(cg->moved_locals[i], name)) return 1;
-    }
-    return 0;
-}
-
 static FnDecl *cg_lookup_fn(Codegen *cg, ForgeStr name) {
-    return (FnDecl *)cg_map_get(&cg->fn_map, forge_str(""), name);
+    FnDecl *fn = cg_map_get(&cg->fn_map, forge_str(""), name);
+    if (!fn && cg->prog->library.present)
+        fn = lookup_module_fn(cg, cg->prog->library.name, name);
+    return fn;
 }
 
 static size_t fn_param_count(FnDecl *fn) {
@@ -199,12 +199,34 @@ static FnDecl *cg_resolve_fn_ref(Codegen *cg, ForgeStr name) {
     return NULL;
 }
 
+static const char *private_prefix(Codegen *cg);
+
+static void emit_module_symbol(Codegen *cg, ForgeStr module, ForgeStr name) {
+    if (!cg->module_prefix) {
+        cg->module_prefix = "";
+        for (size_t i = 0; i < cg->prog->source_count; ++i) {
+            if (strstr(cg->prog->source_files[i]->text, "frmod")) {
+                cg->module_prefix = private_prefix(cg);
+                break;
+            }
+        }
+    }
+    fputs(cg->module_prefix, cg->out);
+    forge_emit_module_symbol(cg->out, module, name);
+}
+
+static void emit_library_symbol(FILE *out, ForgeStr library, ForgeStr name) {
+    char symbol[128];
+    forge_lib_mangle(symbol, sizeof(symbol), library, name);
+    fputs(symbol, out);
+}
+
 static void emit_fn_c_symbol(Codegen *cg, ForgeStr name, FnDecl *fn) {
     if (cg->current_module.len > 0 &&
         lookup_module_fn(cg, cg->current_module, name) == fn) {
-        char sym[128];
-        forge_mod_mangle(sym, sizeof(sym), cg->current_module, name);
-        fputs(sym, cg->out);
+        emit_module_symbol(cg, cg->current_module, name);
+    } else if (cg->prog->library.present && lookup_module_fn(cg, cg->prog->library.name, name) == fn) {
+        emit_library_symbol(cg->out, cg->prog->library.name, name);
     } else {
         fprintf(cg->out, "%.*s", (int)name.len, name.data);
     }
@@ -290,7 +312,7 @@ static void cg_build_symbols(Codegen *cg) {
         cg_map_put(&cg->fn_map, top, prog->functions[i].name, &prog->functions[i]);
     if (prog->library.present) {
         for (size_t i = 0; i < prog->library.fn_count; i++)
-            cg_map_put(&cg->fn_map, top, prog->library.functions[i].name,
+            cg_map_put(&cg->fn_map, prog->library.name, prog->library.functions[i].name,
                        &prog->library.functions[i]);
     }
     for (size_t i = 0; i < prog->module_count; i++) {
@@ -303,8 +325,10 @@ static void cg_build_symbols(Codegen *cg) {
 }
 
 static void cg_free_symbols(Codegen *cg) {
+    free(cg->capture_shapes);
     cg_map_free(&cg->fn_map);
     cg_map_free(&cg->const_map);
+    cg_map_free(&cg->capture_structs);
     forge_local_free(&cg->local_index);
 }
 
@@ -326,100 +350,91 @@ static ForgeType cg_lookup_local(Codegen *cg, ForgeStr name) {
     return i == SIZE_MAX ? forge_type_int() : cg->locals[i].type;
 }
 
-/* Sorted for bsearch: the C names of the stdlib functions that return a
- * string. Keep in strcmp order. */
-static const char *const STDLIB_STRING_FNS[] = {
-    "fr_doc_get",
-    "fr_fs_list_dir", "fr_fs_read", "fr_fs_temp_path",
-    "fr_gpu_backend", "fr_gpu_device_name",
-    "fr_http_get", "fr_http_post",
-    "fr_http_req_body", "fr_http_req_method", "fr_http_req_path",
-    "fr_io_prompt", "fr_io_read_fd", "fr_io_read_line", "fr_io_read_stdin",
-    "fr_json_array_item", "fr_json_get_path_raw", "fr_json_get_path_string",
-    "fr_json_get_string", "fr_json_stringify_int", "fr_json_stringify_str",
-    "fr_lsp_message", "fr_lsp_read_message",
-    "fr_os_argv", "fr_os_executable_path", "fr_os_getenv", "fr_os_temp_file",
-    "fr_proc_output", "fr_proc_stderr", "fr_proc_stdout",
-    "fr_str_append", "fr_str_append_str", "fr_str_builder_finish", "fr_str_builder_finish_take", "fr_str_concat", "fr_str_from_int",
-    "fr_str_sub", "fr_str_trim", "fr_str_view_sub",
-    "fr_tcp_recv",
-    "fr_udp_peer", "fr_udp_recv",
-};
-
-static int cg_str_fn_cmp(const void *key, const void *elem) {
-    return strcmp((const char *)key, *(const char *const *)elem);
-}
-
-static int cg_c_name_returns_string(const char *mapped) {
-    if (!mapped) return 0;
-    return bsearch(mapped, STDLIB_STRING_FNS,
-                   sizeof(STDLIB_STRING_FNS) / sizeof(STDLIB_STRING_FNS[0]),
-                   sizeof(STDLIB_STRING_FNS[0]), cg_str_fn_cmp) != NULL;
-}
-
-/* Resolve a `module.fn(...)` target to its real declaration. File modules and
- * the library currently being compiled are known; a prebuilt library imported
- * as a binary + header is not, and resolution then fails (see CG_STR_UNKNOWN). */
-static FnDecl *cg_resolve_qual_fn(Codegen *cg, ForgeStr module, ForgeStr name) {
-    FnDecl *fn = lookup_module_fn(cg, module, name);
-    if (fn) return fn;
-    LibraryDecl *lib = &cg->prog->library;
-    if (lib->present && forge_str_eq(lib->name, module)) {
-        for (size_t i = 0; i < lib->fn_count; i++) {
-            if (forge_str_eq(lib->functions[i].name, name)) return &lib->functions[i];
+/* Automatic temporaries share C's namespace with callable Forge functions. */
+static const char *private_prefix(Codegen *cg) {
+    if (!cg->private_prefix[0]) {
+        strcpy(cg->private_prefix, "__forge_tmp0_");
+        for (;;) {
+            size_t len = strlen(cg->private_prefix), zeros = 0, ones = 0;
+            bool used = false;
+            for (size_t i = 0; i < cg->prog->source_count; ++i) {
+                const char *p = cg->prog->source_files[i]->text;
+                while ((p = strstr(p, cg->private_prefix)) != NULL) {
+                    used = true;
+                    zeros += p[len] == '0';
+                    ones += p[len] == '1';
+                    ++p;
+                }
+            }
+            if (!used) break;
+            /* The rarer next digit removes at least half the remaining matches. */
+            cg->private_prefix[len] = zeros <= ones ? '0' : '1';
+            cg->private_prefix[len + 1] = '\0';
         }
     }
-    return NULL;
+    return cg->private_prefix;
 }
 
-/* Tri-state: whether an expression yields a C string. UNKNOWN means the
- * declaration is genuinely not visible to this compilation (an external
- * function), in which case the C compiler decides via _Generic instead of us
- * guessing from the spelling of the name. */
-typedef enum { CG_STR_NO = 0, CG_STR_YES, CG_STR_UNKNOWN } CgStrKind;
-
-static CgStrKind cg_type_str_kind(ForgeType ty) {
-    return ty.kind == TY_STRING ? CG_STR_YES : CG_STR_NO;
+static void emit_slot(Codegen *cg, size_t slot) {
+    if (cg->coro_slots[slot].in_frame) fprintf(cg->out, "%s_v%zu", cg->state_prefix, slot);
+    else fprintf(cg->out, "%sv%zu", private_prefix(cg), slot);
 }
 
-static CgStrKind cg_expr_str_kind(Codegen *cg, Expr *e) {
-    if (!e) return CG_STR_NO;
-    switch (e->kind) {
-    case EXPR_STRING:
-        return CG_STR_YES;
-    case EXPR_MOVE:
-        return cg_expr_str_kind(cg, e->as.move_expr);
-    case EXPR_IDENT: {
-        if (cg_is_local(cg, e->as.ident))
-            return cg_type_str_kind(cg_lookup_local(cg, e->as.ident));
-        ConstDecl *c = cg_find_const(cg, e->as.ident);
-        if (c) return (c->value && c->value->kind == EXPR_STRING) ? CG_STR_YES : CG_STR_NO;
-        return cg_type_str_kind(cg_lookup_local(cg, e->as.ident));
+static void emit_binding(Codegen *cg, ForgeStr name) {
+    if (cg->state_prefix) {
+        size_t i = forge_local_find(&cg->local_index, cg->locals, cg->local_count,
+                                    sizeof(*cg->locals), name);
+        if (i != SIZE_MAX) {
+            emit_slot(cg, cg->locals[i].coro_slot);
+            return;
+        }
     }
-    case EXPR_CALL: {
-        const char *mapped = forge_std_c_name(e->as.call.name, cg->imports, cg->import_count);
-        if (mapped) return cg_c_name_returns_string(mapped) ? CG_STR_YES : CG_STR_NO;
-        /* Covers top-level, library and module-internal functions alike. */
-        FnDecl *fn = cg_resolve_fn_ref(cg, e->as.call.name);
-        if (fn) return cg_type_str_kind(fn->ret_type);
-        return CG_STR_UNKNOWN;
-    }
-    case EXPR_QUAL_CALL: {
-        FnDecl *fn = cg_resolve_qual_fn(cg, e->as.qual_call.module, e->as.qual_call.name);
-        if (fn) return cg_type_str_kind(fn->ret_type);
-        return CG_STR_UNKNOWN;
-    }
-    default:
-        return cg_type_str_kind(e->type);
-    }
+    fprintf(cg->out, "%.*s", (int)name.len, name.data);
 }
 
+static void emit_qualified_symbol(Codegen *cg, ForgeStr module, ForgeStr name) {
+    if (forge_import_is_file_module(cg->prog, module))
+        emit_module_symbol(cg, module, name);
+    else
+        emit_library_symbol(cg->out, module, name);
+}
+
+/* The declared FFI parameter carries either an integer cookie or a pointer.
+ * A prebuilt library supplies its own C prototype. */
+static bool emit_callback_argument(Codegen *cg, Expr *arg, Param *param) {
+    ForgeStr module = {0}, name;
+    if (arg->kind == EXPR_IDENT) {
+        name = arg->as.ident;
+        if (cg_is_local(cg, name) || cg_find_const(cg, name)) return false;
+        if (lookup_module_fn(cg, cg->current_module, name)) module = cg->current_module;
+        else if (!cg_lookup_fn(cg, name)) return false;
+    } else if (arg->kind == EXPR_FIELD && arg->as.field.base->kind == EXPR_IDENT) {
+        module = arg->as.field.base->as.ident;
+        name = arg->as.field.field;
+        if (cg_is_local(cg, module) || !lookup_module_fn(cg, module, name)) return false;
+    } else return false;
+    if (param && param->type.kind == TY_INT) fputs("(int64_t)(intptr_t)", cg->out);
+    if (param && param->type.kind == TY_PTR) fputs("(void *)", cg->out);
+    if (module.len) emit_qualified_symbol(cg, module, name);
+    else emit_fn_c_symbol(cg, name, cg_lookup_fn(cg, name));
+    return true;
+}
+
+static void emit_call_arguments(Codegen *cg, Expr **args, size_t count, FnDecl *fn) {
+    Param *param = fn ? fn->params : NULL;
+    for (size_t i = 0; i < count; ++i) {
+        if (i) fputc(',', cg->out);
+        if (!emit_callback_argument(cg, args[i], param)) emit_expr(cg, args[i]);
+        if (param) param = param->next;
+    }
+}
 /* The semantic pass does not cache all inferred expression types. Restrict
  * direct arithmetic lowering to expressions whose integer type is explicit. */
 static bool cg_expr_known_int(Codegen *cg, Expr *e) {
     if (!e) return false;
     switch (e->kind) {
-    case EXPR_INT: case EXPR_BOOL: case EXPR_RECV: case EXPR_INDEX:
+    case EXPR_RECV: return e->type.kind == TY_INT;
+    case EXPR_INT: case EXPR_BOOL: case EXPR_INDEX:
         return true;
     case EXPR_IDENT: {
         if (cg_is_local(cg, e->as.ident)) {
@@ -438,16 +453,12 @@ static bool cg_expr_known_int(Codegen *cg, Expr *e) {
         return fn && (fn->ret_type.kind == TY_INT || fn->ret_type.kind == TY_BOOL);
     }
     case EXPR_QUAL_CALL: {
-        FnDecl *fn = cg_resolve_qual_fn(cg, e->as.qual_call.module, e->as.qual_call.name);
+        FnDecl *fn = lookup_module_fn(cg, e->as.qual_call.module, e->as.qual_call.name);
         return fn && (fn->ret_type.kind == TY_INT || fn->ret_type.kind == TY_BOOL);
     }
     default:
         return e->type.kind == TY_INT || e->type.kind == TY_BOOL;
     }
-}
-
-static int cg_expr_is_string(Codegen *cg, Expr *e) {
-    return cg_expr_str_kind(cg, e) == CG_STR_YES;
 }
 
 static void cg_indent(Codegen *cg) {
@@ -506,7 +517,7 @@ static void emit_c_string_literal(FILE *out, ForgeStr s) {
         default:
             /* Octal (never more than 3 digits) rather than \x, which would
              * greedily swallow a following hex digit. */
-            if (c < 0x20 || c == 0x7f) fprintf(out, "\\%03o", c);
+            if (c < 0x20 || c >= 0x7f) fprintf(out, "\\%03o", c);
             else fputc((char)c, out);
             break;
         }
@@ -523,24 +534,27 @@ static void emit_expr(Codegen *cg, Expr *e) {
     cg_leave(cg);
 }
 
+static void emit_c_int_literal(FILE *out, int64_t value) {
+    if (value == INT64_MIN) fputs("INT64_MIN", out);
+    else if (value < 0) fprintf(out, "(-INT64_C(%lld))", (long long)-value);
+    else fprintf(out, "INT64_C(%lld)", (long long)value);
+}
+
+static void emit_c_float_literal(FILE *out, double value) {
+    char literal[64];
+    snprintf(literal, sizeof(literal), "%.17g", value);
+    fputs(literal, out);
+    if (!strpbrk(literal, ".eE")) fputs(".0", out);
+}
+
 static void emit_expr_inner(Codegen *cg, Expr *e) {
     switch (e->kind) {
     case EXPR_INT:
-        if (e->as.int_val == INT64_MIN) {
-            fputs("(-INT64_C(9223372036854775807) - INT64_C(1))", cg->out);
-        } else if (e->as.int_val < 0) {
-            fprintf(cg->out, "(-INT64_C(%lld))", (long long)-e->as.int_val);
-        } else {
-            fprintf(cg->out, "INT64_C(%lld)", (long long)e->as.int_val);
-        }
+        emit_c_int_literal(cg->out, e->as.int_val);
         break;
-    case EXPR_FLOAT: {
-        char literal[64];
-        snprintf(literal, sizeof(literal), "%.17g", e->as.float_val);
-        fputs(literal, cg->out);
-        if (!strpbrk(literal, ".eE")) fputs(".0", cg->out);
+    case EXPR_FLOAT:
+        emit_c_float_literal(cg->out, e->as.float_val);
         break;
-    }
     case EXPR_BOOL:
         fprintf(cg->out, "%s", e->as.bool_val ? "1" : "0");
         break;
@@ -548,25 +562,22 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
         emit_c_string_literal(cg->out, e->as.string_val);
         break;
     case EXPR_IDENT:
-        if (cg_is_moved(cg, e->as.ident)) {
-            fprintf(stderr, "forge: use of moved value '%.*s'\n",
-                    (int)e->as.ident.len, e->as.ident.data);
-            exit(1);
-        }
         if (!cg_is_local(cg, e->as.ident) && cg_lookup_const(cg, e->as.ident)) {
             fprintf(cg->out, "forge_const_%.*s", (int)e->as.ident.len, e->as.ident.data);
             break;
         }
-        if (cg->state_prefix) fputs(cg->state_prefix, cg->out);
-        fprintf(cg->out, "%.*s", (int)e->as.ident.len, e->as.ident.data);
+        emit_binding(cg, e->as.ident);
         break;
     case EXPR_MOVE:
         if (e->as.move_expr && e->as.move_expr->kind == EXPR_IDENT) {
             ForgeStr name = e->as.move_expr->as.ident;
-            cg_mark_moved(cg, name);
-            fputs("fr_own_take(&", cg->out);
-            if (cg->state_prefix) fputs(cg->state_prefix, cg->out);
-            fprintf(cg->out, "%.*s)", (int)name.len, name.data);
+            if (e->type.kind == TY_STRUCT)
+                fprintf(cg->out, "%smove_record_%.*s(&", private_prefix(cg), (int)e->type.struct_name.len,
+                        e->type.struct_name.data);
+            else
+                fprintf(cg->out, "%smove_string(&", private_prefix(cg));
+            emit_binding(cg, name);
+            fputc(')', cg->out);
         } else {
             emit_expr(cg, e->as.move_expr);
         }
@@ -663,6 +674,24 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
     }
     case EXPR_CALL: {
         ForgeStr name = e->as.call.name;
+        if (forge_str_eq(name, forge_str("!print_arg"))) {
+            fputs("FORGE_PRINT_AUTO(", cg->out);
+            emit_expr(cg, e->as.call.args[0]);
+            fputc(')', cg->out);
+            break;
+        }
+        if ((forge_str_eq(name, forge_str("process_self")) ||
+             forge_str_eq(name, forge_str("process_id"))) && !cg_resolve_fn_ref(cg, name)) {
+            size_t process = cg->process_index;
+            if (e->as.call.arg_count == 1) {
+                ForgeStr dest = e->as.call.args[0]->as.ident;
+                for (process = 0; process < cg->prog->process_count; ++process)
+                    if (forge_str_eq(dest, cg->prog->processes[process].name)) break;
+                if (process == cg->prog->process_count) forge_die("unknown process");
+            }
+            fprintf(cg->out, "((int64_t)(intptr_t)%sp%zu)", private_prefix(cg), process);
+            break;
+        }
         if (emit_thread_call(cg, name, e->as.call.args, e->as.call.arg_count)) break;
         const char *mapped_name = forge_std_c_name(name, cg->imports, cg->import_count);
         if (mapped_name && strcmp(mapped_name, "fr_str_view_at") == 0 &&
@@ -694,48 +723,39 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
         FnDecl *mod_fn = cg->current_module.len > 0
                              ? lookup_module_fn(cg, cg->current_module, name)
                              : NULL;
+        FnDecl *fn = mod_fn ? mod_fn : cg_lookup_fn(cg, name);
         if (c_fn) {
             fprintf(cg->out, "%s(", c_fn);
-        } else if (mod_fn) {
-            char sym[128];
-            forge_mod_mangle(sym, sizeof(sym), cg->current_module, name);
-            fprintf(cg->out, "%s(", sym);
-            e->type = mod_fn->ret_type;
+        } else if (fn) {
+            emit_fn_c_symbol(cg, name, fn);
+            fputc('(', cg->out);
+            e->type = fn->ret_type;
         } else {
-            FnDecl *fn = cg_lookup_fn(cg, name);
-            if (fn) e->type = fn->ret_type;
             fprintf(cg->out, "%.*s(", (int)name.len, name.data);
         }
-        for (size_t i = 0; i < e->as.call.arg_count; i++) {
-            if (i) fputc(',', cg->out);
-            emit_expr(cg, e->as.call.args[i]);
-        }
+        emit_call_arguments(cg, e->as.call.args, e->as.call.arg_count, fn);
         fputc(')', cg->out);
         break;
     }
     case EXPR_RECV:
-        fputs("(fr_recv(fr_coro_process(__coro), &__recv_msg), __recv_msg.value)", cg->out);
+        if (e != cg->received) forge_die("internal error: missing coroutine receive continuation");
+        if (e->type.kind == TY_STRING)
+            fprintf(cg->out, "((const char *)%smsg.payload)", private_prefix(cg));
+        else fprintf(cg->out, "%smsg.value", private_prefix(cg));
         break;
     case EXPR_QUAL_CALL: {
-        char sym[128];
-        FnDecl *qfn = cg_resolve_qual_fn(cg, e->as.qual_call.module, e->as.qual_call.name);
+        FnDecl *qfn = lookup_module_fn(cg, e->as.qual_call.module, e->as.qual_call.name);
         if (qfn) e->type = qfn->ret_type;
-        if (forge_import_is_file_module(cg->prog, e->as.qual_call.module))
-            forge_mod_mangle(sym, sizeof(sym), e->as.qual_call.module, e->as.qual_call.name);
-        else
-            forge_lib_mangle(sym, sizeof(sym), e->as.qual_call.module, e->as.qual_call.name);
-        fprintf(cg->out, "%s(", sym);
-        for (size_t i = 0; i < e->as.qual_call.arg_count; i++) {
-            if (i) fputc(',', cg->out);
-            emit_expr(cg, e->as.qual_call.args[i]);
-        }
+        emit_qualified_symbol(cg, e->as.qual_call.module, e->as.qual_call.name);
+        fputc('(', cg->out);
+        emit_call_arguments(cg, e->as.qual_call.args, e->as.qual_call.arg_count, qfn);
         fputc(')', cg->out);
         break;
     }
     case EXPR_INDEX: {
-        ForgeType base_ty = e->as.index.base->type;
-        if (base_ty.kind == TY_STRING || cg_expr_is_string(cg, e->as.index.base)) {
-            fputs("fr_str_char_at(", cg->out);
+        if (e->as.index.base_kind != TY_PTR) {
+            if (e->as.index.base_kind == TY_STRING) fputs("fr_str_char_at(", cg->out);
+            else fprintf(cg->out, "%sindex_opaque(", private_prefix(cg));
             emit_expr(cg, e->as.index.base);
             fputs(", ", cg->out);
             emit_expr(cg, e->as.index.index);
@@ -756,371 +776,304 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
     }
 }
 
-/* Does this single statement (recursing into its own nested bodies only --
- * never into its siblings) contain a yield/await? Used to decide whether a
- * compound statement needs a re-entry case label, and whether a loop can be
- * emitted as a plain C loop. */
-static bool stmt_has_yield(Stmt *s) {
-    if (!s) return false;
-    switch (s->kind) {
-    case STMT_YIELD:
-    case STMT_AWAIT:
-        return true;
-    case STMT_IF: {
-        for (Stmt *b = s->as.if_stmt.then_br->first; b; b = b->next)
-            if (stmt_has_yield(b)) return true;
-        if (s->as.if_stmt.else_br)
-            for (Stmt *b = s->as.if_stmt.else_br->first; b; b = b->next)
-                if (stmt_has_yield(b)) return true;
-        return false;
-    }
-    case STMT_WHILE:
-        for (Stmt *b = s->as.while_stmt.body->first; b; b = b->next)
-            if (stmt_has_yield(b)) return true;
-        return false;
-    case STMT_BLOCK:
-        for (Stmt *b = s->as.block->first; b; b = b->next)
-            if (stmt_has_yield(b)) return true;
-        return false;
-    default:
-        return false;
-    }
-}
-
 typedef struct {
-    Stmt **items;
-    size_t count;
-    size_t cap;
-} StmtList;
+    CoroSlot *slots;
+    size_t count, capacity, before_last_suspend;
+    bool awaits, receives;
+} CoroLayout;
 
-static void stmt_list_push(StmtList *l, Stmt *s) {
-    l->items = forge_array_reserve(l->items, l->count, &l->cap, sizeof(*l->items), 8);
-    l->items[l->count++] = s;
+static size_t layout_slot(CoroLayout *layout, const ForgeType *type, size_t parent) {
+    layout->slots = forge_array_reserve(layout->slots, layout->count, &layout->capacity,
+                                        sizeof(*layout->slots), 8);
+    layout->slots[layout->count++] = (CoroSlot){.type = type, .parent = parent};
+    return layout->count;
 }
 
-static int cg_is_hoisted(Codegen *cg, Stmt *s) {
-    for (size_t i = 0; i < cg->hoisted_count; i++)
-        if (cg->hoisted[i] == s) return 1;
-    return 0;
+static void layout_suspend(CoroLayout *layout, size_t active) {
+    layout->before_last_suspend = layout->count;
+    while (active) {
+        CoroSlot *slot = &layout->slots[active - 1];
+        if (slot->in_frame) break; /* Its ancestors were marked on the same walk. */
+        slot->in_frame = true;
+        active = slot->parent;
+    }
 }
 
-static int stmt_list_has_name(StmtList *l, ForgeStr name) {
-    for (size_t i = 0; i < l->count; i++)
-        if (forge_str_eq(l->items[i]->as.let.name, name)) return 1;
-    return 0;
+static Expr *received_expr(Stmt *s) {
+    Expr *e = NULL;
+    switch (s->kind) {
+    case STMT_LET: e = s->as.let.init; break;
+    case STMT_ASSIGN: e = s->as.assign.value; break;
+    case STMT_RETURN: e = s->as.ret; break;
+    case STMT_EXPR: e = s->as.expr; break;
+    default: break;
+    }
+    return e && e->kind == EXPR_RECV ? e : NULL;
 }
 
-/* Collect every `let` in a coroutine body, including ones nested in if/while/
- * for/block/match bodies: body emission rewrites all of them into state-struct
- * fields, so the struct has to declare all of them or the generated C
- * references undeclared members. Duplicate names share one slot. */
-static void collect_coro_lets(Stmt *s, StmtList *out) {
+
+static size_t layout_stmts(CoroLayout *layout, Stmt *s, size_t active) {
     for (; s; s = s->next) {
+        if (received_expr(s)) {
+            layout->receives = true;
+            layout_suspend(layout, active);
+        }
         switch (s->kind) {
-        case STMT_LET:
-            if (!stmt_list_has_name(out, s->as.let.name)) stmt_list_push(out, s);
+        case STMT_LET: active = layout_slot(layout, &s->as.let.type, active); break;
+        case STMT_AWAIT:
+            layout->awaits = true;
+            layout_suspend(layout, active);
             break;
+        case STMT_YIELD: layout_suspend(layout, active); break;
         case STMT_IF:
-            collect_coro_lets(s->as.if_stmt.then_br->first, out);
-            if (s->as.if_stmt.else_br) collect_coro_lets(s->as.if_stmt.else_br->first, out);
+            layout_stmts(layout, s->as.if_stmt.then_br->first, active);
+            if (s->as.if_stmt.else_br) layout_stmts(layout, s->as.if_stmt.else_br->first, active);
             break;
-        case STMT_WHILE:
-            collect_coro_lets(s->as.while_stmt.body->first, out);
+        case STMT_FOR: {
+            size_t loop = layout_stmts(layout, s->as.for_stmt.init, active);
+            layout_stmts(layout, s->as.for_stmt.body->first, loop);
+            layout_stmts(layout, s->as.for_stmt.step, loop);
             break;
-        case STMT_FOR:
-            collect_coro_lets(s->as.for_stmt.init, out);
-            collect_coro_lets(s->as.for_stmt.body->first, out);
-            break;
-        case STMT_BLOCK:
-            collect_coro_lets(s->as.block->first, out);
-            break;
+        }
+        case STMT_WHILE: layout_stmts(layout, s->as.while_stmt.body->first, active); break;
+        case STMT_BLOCK: layout_stmts(layout, s->as.block->first, active); break;
         case STMT_MATCH:
             for (MatchArm *a = s->as.match_stmt.arms; a; a = a->next)
-                collect_coro_lets(a->body->first, out);
+                layout_stmts(layout, a->body->first, active);
             break;
-        default:
-            break;
+        default: break;
         }
     }
+    return active;
 }
 
-/* The top-level `let`s whose initialiser the spawn stub runs eagerly, and which
- * the body therefore must not re-run (or their side effects happen twice).
- * Only the leading run of `let`s qualifies: once any other statement has run,
- * an initialiser may depend on what that statement did, and evaluating it
- * early in the stub would read the wrong value. */
-static void collect_hoisted_lets(CoroDecl *coro, StmtList *out) {
-    for (Stmt *s = coro->body.first; s; s = s->next) {
-        if (s->kind != STMT_LET) break;
-        if (s->as.let.init) stmt_list_push(out, s);
+static void bind_coro_slot(Codegen *cg, ForgeStr name, ForgeType type) {
+    cg_push_local(cg, name, type);
+    cg->locals[cg->local_count - 1].coro_slot = cg->next_coro_slot++;
+}
+
+static void emit_coro_let(Codegen *cg, Stmt *s) {
+    bool in_frame = cg->coro_slots[cg->next_coro_slot].in_frame;
+    if (!s->as.let.init && in_frame) {
+        bind_coro_slot(cg, s->as.let.name, s->as.let.type);
+        return;
     }
-}
-
-static void emit_coro_spawn_inits(Codegen *cg, CoroDecl *coro) {
-    StmtList hoisted = { NULL, 0, 0 };
-    collect_hoisted_lets(coro, &hoisted);
-    for (size_t i = 0; i < hoisted.count; i++) {
-        Stmt *s = hoisted.items[i];
-        cg_indent(cg);
-        fprintf(cg->out, "init->%.*s = ", (int)s->as.let.name.len, s->as.let.name.data);
-        const char *saved = cg->state_prefix;
-        cg->state_prefix = "init->";
-        emit_expr(cg, s->as.let.init);
-        cg->state_prefix = saved;
-        fputs(";\n", cg->out);
-    }
-    free(hoisted.items);
-}
-
-static int param_named(Param *params, ForgeStr name) {
-    for (Param *p = params; p; p = p->next)
-        if (forge_str_eq(p->name, name)) return 1;
-    return 0;
-}
-
-static void emit_coro_state_struct(Codegen *cg, CoroDecl *coro) {
-    fprintf(cg->out, "typedef struct {\n");
-    fprintf(cg->out, "    int _forge_step;\n");
-    fprintf(cg->out, "    fr_process_t *proc;\n");
-    fprintf(cg->out, "    int64_t _forge_ret;\n");
-    for (Param *p = coro->params; p; p = p->next) {
-        fputs("    ", cg->out);
-        c_type_name(cg->out, p->type);
-        fprintf(cg->out, " %.*s;\n", (int)p->name.len, p->name.data);
-    }
-    StmtList lets = { NULL, 0, 0 };
-    collect_coro_lets(coro->body.first, &lets);
-    for (size_t i = 0; i < lets.count; i++) {
-        Stmt *s = lets.items[i];
-        if (param_named(coro->params, s->as.let.name)) continue;
-        fputs("    ", cg->out);
+    cg_indent(cg);
+    if (!in_frame) {
         c_type_name(cg->out, s->as.let.type);
-        fprintf(cg->out, " %.*s;\n", (int)s->as.let.name.len, s->as.let.name.data);
+        fputc(' ', cg->out);
     }
-    free(lets.items);
-    fprintf(cg->out, "} %.*s_state_t;\n\n", (int)coro->name.len, coro->name.data);
+    emit_slot(cg, cg->next_coro_slot);
+    if (s->as.let.init) {
+        fputs(" = ", cg->out);
+        emit_expr(cg, s->as.let.init);
+    } else {
+        fputs(" = {0}", cg->out);
+    }
+    fputs(";\n", cg->out);
+    bind_coro_slot(cg, s->as.let.name, s->as.let.type);
 }
 
-static void emit_coro_body(Codegen *cg, CoroDecl *coro, const char *state_var, int *step) {
-    Stmt *s = coro->body.first;
-    cg_enter(cg);
-    while (s) {
-        if (s->kind == STMT_YIELD) {
-            int resume = ++(*step);
-            cg_line(cg, "    if (fr_coro_inline_yield(__coro, %d)) return FR_CORO_YIELDED;", resume);
-            cg_line(cg, "    goto __forge_coro_resume_%d;", resume);
-            cg_line(cg, "case %d:;", resume);
-            cg_line(cg, "__forge_coro_resume_%d:;", resume);
-            s = s->next;
-            continue;
-        }
+static void coro_symbol(Codegen *cg, ForgeStr name, const char *suffix) {
+    fprintf(cg->out, "%sc%zu_%.*s_%s", private_prefix(cg), cg->process_index,
+            (int)name.len, name.data, suffix);
+}
 
-        if (s->kind == STMT_AWAIT) {
-            int resume = ++(*step);
-            cg_line(cg, "    fr_coro_set_step(__coro, %d);", resume);
-            cg_line(cg, "case %d:;", resume);
-            cg_indent(cg);
-            fputs("if (!fr_await_fd(__coro, ", cg->out);
-            emit_expr(cg, s->as.await_expr);
-            fputs(", FR_EVENT_READ)) return FR_CORO_WAITING_IO;\n", cg->out);
-            s = s->next;
-            continue;
-        }
-
-        if (s->kind == STMT_LET) {
-            /* The spawn stub already ran this initialiser into the state
-             * struct; re-running it here would duplicate its side effects. */
-            if (cg_is_hoisted(cg, s)) {
-                s = s->next;
-                continue;
-            }
-            cg_indent(cg);
-            if (cg->state_prefix) fputs(cg->state_prefix, cg->out);
-            fprintf(cg->out, "%.*s = ", (int)s->as.let.name.len, s->as.let.name.data);
-            if (s->as.let.init) emit_expr(cg, s->as.let.init);
-            else fputs("0", cg->out);
-            fputs(";\n", cg->out);
-            s = s->next;
-            continue;
-        }
-
-        if (stmt_has_yield(s) || s->kind == STMT_IF || s->kind == STMT_WHILE ||
-            s->kind == STMT_BLOCK) {
-            cg_line(cg, "case %d:", ++(*step));
-        }
-
-        switch (s->kind) {
-        case STMT_EXPR:
-            cg_indent(cg);
-            emit_expr(cg, s->as.expr);
-            fputs(";\n", cg->out);
-            break;
-        case STMT_RETURN:
-            /* Store the returned value in the state struct so it survives the
-             * coroutine finishing, instead of evaluating and dropping it. */
-            if (s->as.ret) {
-                cg_indent(cg);
-                fprintf(cg->out, "%s->_forge_ret = (int64_t)", state_var);
-                if (cg_expr_is_string(cg, s->as.ret)) fputs("(intptr_t)", cg->out);
-                fputc('(', cg->out);
-                emit_expr(cg, s->as.ret);
-                fputs(");\n", cg->out);
-            }
-            cg_line(cg, "return FR_CORO_DONE;");
-            break;
-        case STMT_IF:
-            cg_line(cg, "if (");
-            emit_expr(cg, s->as.if_stmt.cond);
-            fputs(") {\n", cg->out);
-            cg->indent++;
-            emit_coro_body(cg, &(CoroDecl){ .body = *s->as.if_stmt.then_br }, state_var, step);
-            cg->indent--;
-            cg_indent(cg);
-            fputs("}", cg->out);
-            if (s->as.if_stmt.else_br) {
-                fputs(" else {\n", cg->out);
-                cg->indent++;
-                emit_coro_body(cg, &(CoroDecl){ .body = *s->as.if_stmt.else_br }, state_var, step);
-                cg->indent--;
-                cg_line(cg, "}");
-            } else {
-                fputc('\n', cg->out);
-            }
-            break;
-        case STMT_WHILE:
-            cg_line(cg, "while (");
-            emit_expr(cg, s->as.while_stmt.cond);
-            fputs(") {\n", cg->out);
-            cg->indent++;
-            emit_coro_body(cg, &(CoroDecl){ .body = *s->as.while_stmt.body }, state_var, step);
-            cg->indent--;
-            cg_line(cg, "}");
-            break;
-        case STMT_BREAK:
-            /* The resume switch surrounds the generated loop. C therefore
-             * targets the innermost loop, including after a yield resumes. */
-            cg_line(cg, "break;");
-            break;
-        case STMT_CONTINUE:
-            cg_line(cg, "continue;");
-            break;
-        case STMT_SPAWN:
-            cg_line(cg, "%.*s_spawn(%s->proc", (int)s->as.spawn.coro_name.len,
-                    s->as.spawn.coro_name.data, state_var);
-            for (size_t i = 0; i < s->as.spawn.arg_count; i++) {
-                fputs(", ", cg->out);
-                emit_expr(cg, s->as.spawn.args[i]);
-            }
-            fputs(");\n", cg->out);
-            break;
-        case STMT_SEND:
-            cg_indent(cg);
-            if (s->as.send.move_) {
-                /* Forge strings can point into a literal or an arena. The
-                 * mailbox consumes a malloc-backed payload even on rejection,
-                 * so never pass a borrowed string directly to fr_send_move. */
-                fputs("__forge_send_owned_string((fr_process_t *)(intptr_t)(", cg->out);
-                emit_expr(cg, s->as.send.target);
-                fprintf(cg->out, "), %d, &", s->as.send.tag);
-                if (!s->as.send.value || s->as.send.value->kind != EXPR_IDENT)
-                    forge_die("owned send requires a named string binding");
-                if (cg->state_prefix) fputs(cg->state_prefix, cg->out);
-                fprintf(cg->out, "%.*s", (int)s->as.send.value->as.ident.len,
-                        s->as.send.value->as.ident.data);
-                fputs(");\n", cg->out);
-            } else {
-                fputs("fr_send(", cg->out);
-                emit_expr(cg, s->as.send.target);
-                fprintf(cg->out, ", %d, ", s->as.send.tag);
-                emit_expr(cg, s->as.send.value);
-                fputs(", NULL, 0);\n", cg->out);
-            }
-            break;
-        case STMT_ASSIGN:
-            cg_indent(cg);
-            if (cg->state_prefix) fputs(cg->state_prefix, cg->out);
-            fprintf(cg->out, "%.*s = ", (int)s->as.assign.name.len, s->as.assign.name.data);
-            emit_expr(cg, s->as.assign.value);
-            fputs(";\n", cg->out);
-            break;
-        case STMT_BLOCK:
-            cg->indent++;
-            emit_coro_body(cg, &(CoroDecl){ .body = *s->as.block }, state_var, step);
-            cg->indent--;
-            break;
-        default:
-            break;
-        }
-        s = s->next;
+static void coro_spawn_signature(Codegen *cg, CoroDecl *coro) {
+    fputs("static void ", cg->out);
+    coro_symbol(cg, coro->name, "spawn");
+    fprintf(cg->out, "(fr_process_t *%sproc", private_prefix(cg));
+    size_t i = 0;
+    for (Param *p = coro->params; p; p = p->next, i++) {
+        fputs(", ", cg->out);
+        c_type_name(cg->out, p->type);
+        fprintf(cg->out, " %sarg%zu", private_prefix(cg), i);
     }
+    fputc(')', cg->out);
+}
+
+/* Once published, a child can outlive the spawning coroutine's arena.
+ * Store captured strings in the same allocation the scheduler already owns. */
+static void emit_capture_helper(Codegen *cg);
+
+static size_t capture_struct_index(Codegen *cg, ForgeType type) {
+    if (!cg->prog->struct_count) return SIZE_MAX;
+    ForgeStr scope = forge_str("");
+    if (!cg->capture_structs.cap) {
+        cg_map_init(&cg->capture_structs, cg->prog->struct_count);
+        for (size_t i = 0; i < cg->prog->struct_count; ++i)
+            cg_map_put(&cg->capture_structs, scope, cg->prog->structs[i].name, &cg->prog->structs[i]);
+    }
+    StructDecl *sd = cg_map_get(&cg->capture_structs, scope, type.struct_name);
+    return sd ? (size_t)(sd - cg->prog->structs) : SIZE_MAX;
+}
+
+static size_t capture_count_add(size_t a, size_t b) {
+    if (b > SIZE_MAX - a) forge_die("coroutine capture has too many string fields");
+    return a + b;
+}
+
+static void emit_capture_field(Codegen *cg, ForgeType type, CaptureShape *shapes) {
+    size_t id = type.kind == TY_STRUCT ? capture_struct_index(cg, type) : SIZE_MAX;
+    if (id != SIZE_MAX && shapes[id].strings)
+        fprintf(cg->out, ", %sf%zu, sizeof(%sf%zu)/sizeof(%sf%zu[0])},\n",
+                private_prefix(cg), id, private_prefix(cg), id, private_prefix(cg), id);
+    else
+        fputs(", NULL, 0},\n", cg->out);
+}
+
+/* Emit one descriptor per reachable type, even when the same nested type
+ * occurs in many fields. The generated program walks actual fields at spawn. */
+static size_t capture_shape(Codegen *cg, ForgeType type) {
+    if (type.kind == TY_STRING && !cg->capture_helper_emitted) {
+        emit_capture_helper(cg);
+        cg->capture_helper_emitted = true;
+    }
+    if (type.kind != TY_STRUCT) return type.kind == TY_STRING;
+    size_t id = capture_struct_index(cg, type);
+    if (id == SIZE_MAX) return 0;
+    if (!cg->capture_shapes)
+        cg->capture_shapes = forge_calloc_array(cg->prog->struct_count, sizeof(*cg->capture_shapes));
+    CaptureShape *shape = &cg->capture_shapes[id];
+    if (shape->ready) return shape->strings;
+    if (shape->visiting) forge_die("recursive by-value coroutine capture");
+    cg_enter(cg);
+    shape->visiting = true;
+    StructDecl *sd = &cg->prog->structs[id];
+    for (Field *f = sd->fields; f; f = f->next)
+        shape->strings = capture_count_add(shape->strings, capture_shape(cg, f->type));
+    if (shape->strings) {
+        fprintf(cg->out, "    static const %scapture_field %sf%zu[] = {\n", private_prefix(cg), private_prefix(cg), id);
+        for (Field *f = sd->fields; f; f = f->next) {
+            if (!capture_shape(cg, f->type)) continue;
+            fprintf(cg->out, "        {offsetof(%.*s, %.*s)", (int)sd->name.len, sd->name.data,
+                    (int)f->name.len, f->name.data);
+            emit_capture_field(cg, f->type, cg->capture_shapes);
+        }
+        fputs("    };\n", cg->out);
+    }
+    shape->visiting = false;
+    shape->ready = true;
     cg_leave(cg);
+    return shape->strings;
+}
+
+static void emit_string_captures(Codegen *cg, CoroDecl *coro) {
+    size_t count = 0;
+    const char *prefix = private_prefix(cg);
+    fprintf(cg->out, "    static const %scapture_field %sfields[] = {\n", prefix, prefix);
+    for (size_t i = 0; i < cg->local_count; ++i) {
+        ForgeType type = cg->locals[i].type;
+        size_t strings = capture_shape(cg, type);
+        if (!strings) continue;
+        count = capture_count_add(count, strings);
+        fputs("        {offsetof(", cg->out);
+        coro_symbol(cg, coro->name, "state");
+        fprintf(cg->out, ", _v%zu)", i);
+        emit_capture_field(cg, type, cg->capture_shapes);
+    }
+    fprintf(cg->out, "    };\n    size_t %sbytes = sizeof(*%sframe);\n", prefix, prefix);
+    fprintf(cg->out, "    %sframe = %scapture_strings(%sframe, &%sbytes, %sfields, sizeof(%sfields)/sizeof(%sfields[0]), %zu);\n",
+            prefix, prefix, prefix, prefix, prefix, prefix, prefix, count);
 }
 
 static void emit_coro_fn(Codegen *cg, CoroDecl *coro) {
-    emit_coro_state_struct(cg, coro);
-    fprintf(cg->out, "static fr_coro_status_t %.*s_fn(fr_coro_t *__coro, void *__userdata) {\n",
-            (int)coro->name.len, coro->name.data);
-    fprintf(cg->out, "    %.*s_state_t *%s = (%.*s_state_t *)__userdata;\n",
-            (int)coro->name.len, coro->name.data, "st",
-            (int)coro->name.len, coro->name.data);
-    fputs("    fr_msg_t __recv_msg;\n", cg->out);
-    fputs("    switch (fr_coro_step(__coro)) {\n", cg->out);
-    cg->indent++;
-    cg_line(cg, "default:");
-    const char *saved_prefix = cg->state_prefix;
-    cg->state_prefix = "st->";
-    cg_begin_function(cg);
-    for (Param *p = coro->params; p; p = p->next) cg_push_local(cg, p->name, p->type);
-    StmtList lets = { NULL, 0, 0 };
-    collect_coro_lets(coro->body.first, &lets);
-    for (size_t i = 0; i < lets.count; i++)
-        cg_push_local(cg, lets.items[i]->as.let.name, lets.items[i]->as.let.type);
-    free(lets.items);
-
-    StmtList hoisted = { NULL, 0, 0 };
-    collect_hoisted_lets(coro, &hoisted);
-    cg->hoisted = hoisted.items;
-    cg->hoisted_count = hoisted.count;
-
-    int step = 0;
-    emit_coro_body(cg, coro, "st", &step);
-
-    cg->hoisted = NULL;
-    cg->hoisted_count = 0;
-    free(hoisted.items);
-    cg->state_prefix = saved_prefix;
-    forge_local_truncate(&cg->local_index, 0); cg->local_count = 0;
-    cg->indent--;
-    fputs("    }\n", cg->out);
-    fputs("    return FR_CORO_DONE;\n", cg->out);
-    fputs("}\n\n", cg->out);
-
-    cg_begin_function(cg);
-    fprintf(cg->out, "static void %.*s_spawn(fr_process_t *proc", (int)coro->name.len, coro->name.data);
+    CoroLayout layout = {0};
+    bool captures = false;
+    size_t eager = 0;
     for (Param *p = coro->params; p; p = p->next) {
-        fputs(", ", cg->out);
-        c_type_name(cg->out, p->type);
-        fprintf(cg->out, " %.*s", (int)p->name.len, p->name.data);
+        captures |= capture_shape(cg, p->type) != 0;
+        eager = layout_slot(&layout, &p->type, eager);
     }
-    fputs(") {\n", cg->out);
-    fprintf(cg->out, "    %.*s_state_t *init = (%.*s_state_t *)calloc(1, sizeof(%.*s_state_t));\n",
-            (int)coro->name.len, coro->name.data,
-            (int)coro->name.len, coro->name.data,
-            (int)coro->name.len, coro->name.data);
-    fputs("    if (!init) { fprintf(stderr, \"forge: out of memory\\n\"); abort(); }\n", cg->out);
-    fputs("    init->proc = proc;\n", cg->out);
-    for (Param *p = coro->params; p; p = p->next) {
-        fprintf(cg->out, "    init->%.*s = %.*s;\n", (int)p->name.len, p->name.data,
-                (int)p->name.len, p->name.data);
+    Stmt *body = coro->body.first;
+    while (body && body->kind == STMT_LET && body->as.let.name.data[0] != '!' &&
+           !forge_expr_receives(body->as.let.init)) {
+        if (body->as.let.type.kind == TY_STRUCT ||
+            (body->as.let.init && body->as.let.init->kind != EXPR_STRING))
+            captures |= capture_shape(cg, body->as.let.type) != 0 && body->as.let.init;
+        eager = layout_slot(&layout, &body->as.let.type, eager);
+        body = body->next;
     }
-    cg->indent = 1;
-    emit_coro_spawn_inits(cg, coro);
+    layout_suspend(&layout, eager);
+    body = forge_lower_coro_receives(&coro->body, body);
+    layout_stmts(&layout, body, eager);
+    cg->coro_slots = layout.slots;
+
+    fputs("typedef struct {\n", cg->out);
+    size_t extra_autos = 0;
+    bool has_frame = layout.awaits;
+    for (size_t i = 0; i < layout.before_last_suspend; ++i) {
+        CoroSlot *slot = &layout.slots[i];
+        /* Limit additional worker-stack storage to 512 scalars (4 KiB on our
+         * native targets). A by-value struct can have arbitrary size. */
+        if (!slot->in_frame && slot->type->kind != TY_STRUCT && extra_autos < 512) {
+            ++extra_autos;
+            continue;
+        }
+        slot->in_frame = true;
+        fputs("    ", cg->out);
+        c_type_name(cg->out, *slot->type);
+        fprintf(cg->out, " _v%zu;\n", i);
+        has_frame = true;
+    }
+    if (layout.awaits) fputs("    int64_t fd;\n", cg->out);
+    if (!has_frame)
+        fputs("    char unused;\n", cg->out);
+    fputs("} ", cg->out);
+    coro_symbol(cg, coro->name, "state");
+    fputs(";\n\nstatic fr_coro_status_t ", cg->out);
+    coro_symbol(cg, coro->name, "run");
+    const char *prefix = private_prefix(cg);
+    char frame_access[sizeof(cg->private_prefix) + 16];
+    snprintf(frame_access, sizeof(frame_access), "%sframe->", prefix);
+    fprintf(cg->out, "(fr_coro_t *%scoro, void *%sdata) {\n    ", prefix, prefix);
+    coro_symbol(cg, coro->name, "state");
+    fprintf(cg->out, " *%sframe = %sdata;\n", prefix, prefix);
+    if (layout.receives) fprintf(cg->out, "    fr_msg_t %smsg;\n", prefix);
+    fprintf(cg->out, "    switch (fr_coro_step(%scoro)) {\n    default:;\n", prefix);
+    cg_begin_function(cg);
+    cg->state_prefix = frame_access;
+    for (Param *p = coro->params; p; p = p->next) bind_coro_slot(cg, p->name, p->type);
+    for (Stmt *s = coro->body.first; s != body; s = s->next)
+        bind_coro_slot(cg, s->as.let.name, s->as.let.type);
+    cg->indent = 2;
+    char process[sizeof(cg->private_prefix) + 32];
+    snprintf(process, sizeof(process), "%sp%zu", prefix, cg->process_index);
+    emit_stmts(cg, body, process, true);
+    fputs("    }\n    return FR_CORO_DONE;\n}\n\n", cg->out);
+
+    cg_begin_function(cg);
+    cg->state_prefix = frame_access;
+    coro_spawn_signature(cg, coro);
+    fputs(" {\n", cg->out);
+    if (has_frame) {
+        fputs("    ", cg->out);
+        coro_symbol(cg, coro->name, "state");
+        fprintf(cg->out, " *%sframe = calloc(1, sizeof(*%sframe));\n", prefix, prefix);
+        fprintf(cg->out, "    if (!%sframe) { fprintf(stderr, \"forge: out of memory\\n\"); abort(); }\n", prefix);
+        for (Param *p = coro->params; p; p = p->next) {
+            fprintf(cg->out, "    %s_v%zu = %sarg%zu;\n", frame_access, cg->next_coro_slot, prefix, cg->next_coro_slot);
+            bind_coro_slot(cg, p->name, p->type);
+        }
+        cg->indent = 1;
+        for (Stmt *s = coro->body.first; s != body; s = s->next) emit_coro_let(cg, s);
+        if (captures) emit_string_captures(cg, coro);
+    }
+    cg->state_prefix = NULL;
     cg->indent = 0;
-    fprintf(cg->out, "    if (!fr_coro_spawn(proc, %.*s_fn, init, sizeof(%.*s_state_t))) {\n",
-            (int)coro->name.len, coro->name.data,
-            (int)coro->name.len, coro->name.data);
-    fputs("        free(init); fprintf(stderr, \"forge: cannot create coroutine\\n\"); abort();\n    }\n", cg->out);
-    fputs("}\n\n", cg->out);
+    fprintf(cg->out, "    if (!fr_coro_spawn(%sproc, ", prefix);
+    coro_symbol(cg, coro->name, "run");
+    if (has_frame) {
+        fprintf(cg->out, ", %sframe, ", prefix);
+        if (captures) fprintf(cg->out, "%sbytes", prefix);
+        else fprintf(cg->out, "sizeof(*%sframe)", prefix);
+        fprintf(cg->out, ")) {\n        free(%sframe);\n", prefix);
+    } else {
+        fputs(", NULL, 0)) {\n", cg->out);
+    }
+    fputs("        fprintf(stderr, \"forge: cannot create coroutine\\n\"); abort();\n    }\n}\n\n", cg->out);
+    cg->coro_slots = NULL;
+    free(layout.slots);
 }
 
 /* Local declarations are a stack: exiting a generated C block restores the
@@ -1596,8 +1549,8 @@ static void emit_for_step_inline(Codegen *cg, Stmt *step) {
     for (Stmt *s = step; s; s = s->next) {
         if (s != step) fputs(", ", cg->out);
         if (s->kind == STMT_ASSIGN) {
-            if (cg->state_prefix) fputs(cg->state_prefix, cg->out);
-            fprintf(cg->out, "%.*s = ", (int)s->as.assign.name.len, s->as.assign.name.data);
+            emit_binding(cg, s->as.assign.name);
+            fputs(" = ", cg->out);
             emit_assignment_rhs(cg, s);
         } else {
             emit_expr(cg, s->as.expr);
@@ -1605,11 +1558,6 @@ static void emit_for_step_inline(Codegen *cg, Stmt *step) {
     }
 }
 
-static bool block_has_yield(Stmt *first) {
-    for (Stmt *b = first; b; b = b->next)
-        if (stmt_has_yield(b)) return true;
-    return false;
-}
 
 typedef struct { int64_t low, high; } CgIntRange;
 
@@ -1894,14 +1842,38 @@ static Stmt *cg_find_view_append_loop(Codegen *cg, Stmt *binding) {
     return cg_append_loop_matches(cg, view, loop, "fr_str_view_append_byte") ? loop : NULL;
 }
 
+static void emit_local_type(Codegen *cg, Stmt *s) {
+    ForgeType type = s->as.let.type;
+    if (s->as.let.owned_ && type.kind == TY_STRUCT)
+        fprintf(cg->out, "%srecord_%.*s", private_prefix(cg), (int)type.struct_name.len, type.struct_name.data);
+    else
+        c_type_name(cg->out, type);
+}
+
 static void emit_local_let(Codegen *cg, Stmt *s) {
+    Expr *init = s->as.let.init;
+    bool moves_shadow = init && init->kind == EXPR_MOVE &&
+        forge_str_eq(init->as.move_expr->as.ident, s->as.let.name);
+    bool borrows_shadow = s->as.let.borrowed_ && init && init->kind == EXPR_IDENT &&
+        forge_str_eq(init->as.ident, s->as.let.name);
+    char temporary[sizeof(cg->private_prefix) + 32];
+    if (moves_shadow || borrows_shadow) {
+        /* C brings the new name into scope before evaluating its initializer. */
+        snprintf(temporary, sizeof(temporary), "%sm%zu", private_prefix(cg), cg->move_temp++);
+        cg_indent(cg);
+        emit_local_type(cg, s);
+        fprintf(cg->out, " %s = ", temporary);
+        emit_expr(cg, init);
+        fputs(";\n", cg->out);
+    }
     cg_push_local(cg, s->as.let.name, s->as.let.type);
     cg_indent(cg);
-    c_type_name(cg->out, s->as.let.type);
+    emit_local_type(cg, s);
     fprintf(cg->out, " %.*s", (int)s->as.let.name.len, s->as.let.name.data);
     if (s->as.let.init) {
         fputs(" = ", cg->out);
-        emit_expr(cg, s->as.let.init);
+        if (moves_shadow || borrows_shadow) fputs(temporary, cg->out);
+        else emit_expr(cg, s->as.let.init);
     }
     fputs(";\n", cg->out);
 }
@@ -2449,8 +2421,25 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
     cg_enter(cg);
     Stmt *block_first = s;
     while (s) {
+        cg->received = in_coro ? received_expr(s) : NULL;
+        if (cg->received) {
+            int resume = ++cg->resume_step;
+            cg_line(cg, "case %d:;", resume);
+            const char *prefix = private_prefix(cg);
+            cg_line(cg, "if (!fr_try_recv(fr_coro_process(%scoro), &%smsg)) {", prefix, prefix);
+            cg_line(cg, "    fr_coro_set_step(%scoro, %d);", prefix, resume);
+            cg_line(cg, "    return FR_CORO_WAITING_RECV;");
+            cg_line(cg, "}");
+            if (cg->received->type.kind == TY_STRING)
+                cg_line(cg, "if (!%sreceive_string(%scoro, &%smsg)) return FR_CORO_ERROR;", prefix, prefix, prefix);
+            else cg_line(cg, "fr_msg_free_payload(&%smsg);", prefix);
+        }
         switch (s->kind) {
         case STMT_LET: {
+            if (in_coro) {
+                emit_coro_let(cg, s);
+                break;
+            }
             Stmt *append_loop = NULL;
             CgReservedBuilderLoop reserved = !in_coro ? cg_reserved_builder_loop(cg, s) : (CgReservedBuilderLoop){0};
             Stmt *view_append_loop = !in_coro ? cg_find_view_append_loop(cg, s) : NULL;
@@ -2482,6 +2471,15 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
             break;
         case STMT_RETURN:
             cg_indent(cg);
+            if (in_coro) {
+                if (s->as.ret) {
+                    fputs("(void)(", cg->out);
+                    emit_expr(cg, s->as.ret);
+                    fputs("); ", cg->out);
+                }
+                fputs("return FR_CORO_DONE;\n", cg->out);
+                break;
+            }
             fputs("return ", cg->out);
             if (s->as.ret) emit_expr(cg, s->as.ret);
             fputs(";\n", cg->out);
@@ -2524,8 +2522,8 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
         case STMT_FOR: {
             Stmt *saved_increment = cg->safe_increment;
             size_t saved_locals = cg->local_count;
-            bool suspends = block_has_yield(s->as.for_stmt.body->first);
-            bool inline_step = for_step_inlinable(s->as.for_stmt.step);
+            bool inline_step = for_step_inlinable(s->as.for_stmt.step) &&
+                !(in_coro && s->as.for_stmt.step && received_expr(s->as.for_stmt.step));
             int saved_cont = cg->continue_label;
             cg_indent(cg);
             fputs("{\n", cg->out);
@@ -2533,7 +2531,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
             if (s->as.for_stmt.init) emit_stmts(cg, s->as.for_stmt.init, proc_var, in_coro);
             cg->safe_increment = prove_loop_increment(cg, s->as.for_stmt.cond,
                 s->as.for_stmt.body, s->as.for_stmt.step);
-            if (!suspends && inline_step) {
+            if (inline_step) {
                 /* Real C for-loop: `continue` then runs the step, as it must.
                  * The while-desugaring below skips it and spins forever. */
                 cg_indent(cg);
@@ -2550,7 +2548,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
                 cg_indent(cg);
                 fputs("}\n", cg->out);
             } else {
-                /* Suspending body (or a step we cannot inline): desugar to a
+                /* For a step we cannot inline, desugar to a
                  * while loop, and route `continue` to a label placed just
                  * before the step so the step still runs. */
                 int label = ++cg->label_seq;
@@ -2586,8 +2584,8 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
             break;
         case STMT_SPAWN:
             cg_indent(cg);
-            fprintf(cg->out, "%.*s_spawn(%s", (int)s->as.spawn.coro_name.len,
-                    s->as.spawn.coro_name.data, proc_var);
+            coro_symbol(cg, s->as.spawn.coro_name, "spawn");
+            fprintf(cg->out, "(%s", proc_var);
             for (size_t i = 0; i < s->as.spawn.arg_count; i++) {
                 fputs(", ", cg->out);
                 emit_expr(cg, s->as.spawn.args[i]);
@@ -2597,36 +2595,44 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
         case STMT_SEND:
             cg_indent(cg);
             if (s->as.send.move_) {
-                fputs("__forge_send_owned_string((fr_process_t *)(intptr_t)(", cg->out);
+                fprintf(cg->out, "%ssend_owned_string((fr_process_t *)(intptr_t)(", private_prefix(cg));
                 emit_expr(cg, s->as.send.target);
                 fprintf(cg->out, "), %d, &", s->as.send.tag);
                 if (!s->as.send.value || s->as.send.value->kind != EXPR_IDENT)
                     forge_die("owned send requires a named string binding");
-                fprintf(cg->out, "%.*s", (int)s->as.send.value->as.ident.len,
-                        s->as.send.value->as.ident.data);
+                emit_binding(cg, s->as.send.value->as.ident);
                 fputs(");\n", cg->out);
             } else {
-                fputs("fr_send(", cg->out);
+                fputs("fr_send((fr_process_t *)(intptr_t)(", cg->out);
                 emit_expr(cg, s->as.send.target);
-                fprintf(cg->out, ", %d, ", s->as.send.tag);
+                fprintf(cg->out, "), %d, ", s->as.send.tag);
                 emit_expr(cg, s->as.send.value);
                 fputs(", NULL, 0);\n", cg->out);
             }
             break;
-        case STMT_YIELD:
-            if (in_coro) cg_line(cg, "return fr_yield(__coro);");
+        case STMT_YIELD: {
+            int resume = ++cg->resume_step;
+            cg_line(cg, "if (fr_coro_inline_yield(%scoro, %d)) return FR_CORO_YIELDED;", private_prefix(cg), resume);
+            cg_line(cg, "case %d:;", resume);
             break;
-        case STMT_AWAIT:
-            if (in_coro) {
-                cg_indent(cg);
-                fputs("if (!fr_await_fd(__coro, ", cg->out);
-                emit_expr(cg, s->as.await_expr);
-                fputs(", FR_EVENT_READ)) return fr_yield(__coro);\n", cg->out);
-            }
+        }
+        case STMT_AWAIT: {
+            int resume = ++cg->resume_step;
+            cg_indent(cg);
+            fprintf(cg->out, "%sfd = ", cg->state_prefix);
+            emit_expr(cg, s->as.await_expr);
+            fputs(";\n", cg->out);
+            cg_line(cg, "fr_coro_set_step(%scoro, %d);", private_prefix(cg), resume);
+            cg_line(cg, "case %d:;", resume);
+            cg_line(cg, "{ int ready = fr_await_fd(%scoro, %sfd, FR_EVENT_READ);", private_prefix(cg), cg->state_prefix);
+            cg_line(cg, "  if (!ready) return FR_CORO_WAITING_IO;");
+            cg_line(cg, "  if (ready < 0) return FR_CORO_ERROR; }");
             break;
+        }
         case STMT_ASSIGN:
             cg_indent(cg);
-            fprintf(cg->out, "%.*s = ", (int)s->as.assign.name.len, s->as.assign.name.data);
+            emit_binding(cg, s->as.assign.name);
+            fputs(" = ", cg->out);
             emit_assignment_rhs(cg, s);
             fputs(";\n", cg->out);
             break;
@@ -2635,7 +2641,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
             fputs("{\n", cg->out);
             cg->indent++;
             cg_indent(cg);
-            fputs("int64_t __match_val = ", cg->out);
+            fprintf(cg->out, "int64_t %smatch = ", private_prefix(cg));
             emit_expr(cg, s->as.match_stmt.scrutinee);
             fputs(";\n", cg->out);
             MatchArm *arm = s->as.match_stmt.arms;
@@ -2652,7 +2658,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
                 if (arm->wildcard) {
                     fputs(first ? "if (1)" : "else", cg->out);
                 } else {
-                    fprintf(cg->out, "%s (__match_val == %lld)", first ? "if" : "else if",
+                    fprintf(cg->out, "%s (%smatch == %lld)", first ? "if" : "else if", private_prefix(cg),
                             (long long)arm->int_pat);
                 }
                 fputs(" {\n", cg->out);
@@ -2695,13 +2701,13 @@ static void emit_consts(Program *prog, FILE *out) {
         case EXPR_INT:
             fprintf(out, "static const int64_t forge_const_%.*s = ",
                     (int)c->name.len, c->name.data);
-            if (c->value->as.int_val == INT64_MIN) fputs("INT64_MIN", out);
-            else fprintf(out, "INT64_C(%lld)", (long long)c->value->as.int_val);
+            emit_c_int_literal(out, c->value->as.int_val);
             fputs(";\n", out);
             break;
         case EXPR_FLOAT:
-            fprintf(out, "static const double forge_const_%.*s = %.17g;\n",
-                    (int)c->name.len, c->name.data, c->value->as.float_val);
+            fprintf(out, "static const double forge_const_%.*s = ", (int)c->name.len, c->name.data);
+            emit_c_float_literal(out, c->value->as.float_val);
+            fputs(";\n", out);
             break;
         case EXPR_BOOL:
             fprintf(out, "static const int forge_const_%.*s = %d;\n",
@@ -2733,11 +2739,8 @@ static void emit_import_headers(Program *prog, FILE *out) {
     }
 }
 
-static void emit_fn_signature(FILE *out, const char *name, FnDecl *fn) {
-    c_type_name(out, fn->ret_type);
-    if (name && name[0]) fprintf(out, " %s", name);
-    fputs("(", out);
-    Param *p = fn->params;
+static void emit_parameters(FILE *out, Param *p) {
+    fputc('(', out);
     bool first = true;
     while (p) {
         if (!first) fputs(", ", out);
@@ -2749,8 +2752,33 @@ static void emit_fn_signature(FILE *out, const char *name, FnDecl *fn) {
     fputs(")", out);
 }
 
-static void emit_structs(Program *prog, FILE *out) {
+static void emit_fn_signature(FILE *out, ForgeStr name, FnDecl *fn) {
+    c_type_name(out, fn->ret_type);
+    fputc(' ', out);
+    fwrite(name.data, 1, name.len, out);
+    emit_parameters(out, fn->params);
+}
+
+static void emit_module_signature(Codegen *cg, ForgeStr module, FnDecl *fn) {
+    c_type_name(cg->out, fn->ret_type);
+    fputc(' ', cg->out);
+    emit_module_symbol(cg, module, fn->name);
+    emit_parameters(cg->out, fn->params);
+}
+
+static void emit_extern_signatures(Program *prog, FILE *out) {
+    for (size_t i = 0; i < prog->fn_count; ++i) {
+        FnDecl *fn = &prog->functions[i];
+        if (!fn->is_extern) continue;
+        fputs("extern ", out);
+        emit_fn_signature(out, fn->name, fn);
+        fputs(";\n", out);
+    }
+}
+
+static void emit_structs(Program *prog, FILE *out, const bool *included) {
     for (size_t i = 0; i < prog->struct_count; i++) {
+        if (included && !included[i]) continue;
         StructDecl *sd = &prog->structs[i];
         fprintf(out, "typedef struct {\n");
         for (Field *f = sd->fields; f; f = f->next) {
@@ -2762,17 +2790,69 @@ static void emit_structs(Program *prog, FILE *out) {
     }
 }
 
+static void mark_public_record(Program *p, ForgeLocalIndex *index, ForgeType type, bool **included) {
+    if (type.kind != TY_STRUCT) return;
+    size_t pos = forge_local_find(index, p->structs, p->struct_count, sizeof(StructDecl), type.struct_name);
+    if (pos == SIZE_MAX) return;
+    if (!*included) *included = forge_calloc_array(p->struct_count, sizeof(**included));
+    (*included)[pos] = true;
+}
+
+static void emit_public_records(Program *p, FILE *out) {
+    ForgeLocalIndex index = {.count = p->struct_count};
+    bool *included = NULL;
+    for (size_t i = 0; i < p->library.fn_count; ++i) {
+        FnDecl *fn = &p->library.functions[i];
+        mark_public_record(p, &index, fn->ret_type, &included);
+        for (Param *param = fn->params; param; param = param->next)
+            mark_public_record(p, &index, param->type, &included);
+    }
+    if (included) {
+        /* By-value field layouts precede their enclosing struct in generated C. */
+        for (size_t i = p->struct_count; i-- > 0;)
+            if (included[i])
+                for (Field *f = p->structs[i].fields; f; f = f->next)
+                    mark_public_record(p, &index, f->type, &included);
+        emit_structs(p, out, included);
+    }
+    free(included);
+    forge_local_free(&index);
+}
+
 static void emit_enums(Program *prog, FILE *out) {
     for (size_t i = 0; i < prog->enum_count; i++) {
         EnumDecl *ed = &prog->enums[i];
         fprintf(out, "typedef enum {\n");
         for (EnumVariant *v = ed->variants; v; v = v->next) {
-            fprintf(out, "    %.*s_%.*s = %lld,\n",
+            fprintf(out, "    %.*s_%.*s = ",
                     (int)ed->name.len, ed->name.data,
-                    (int)v->name.len, v->name.data,
-                    (long long)v->value);
+                    (int)v->name.len, v->name.data);
+            emit_c_int_literal(out, v->value);
+            fputs(",\n", out);
         }
         fprintf(out, "} %.*s;\n\n", (int)ed->name.len, ed->name.data);
+    }
+}
+
+static bool has_owned_records(Program *prog) {
+    for (size_t i = 0; i < prog->struct_count; ++i)
+        if (prog->structs[i].owned_value) return true;
+    return false;
+}
+
+static void emit_record_moves(Codegen *cg) {
+    for (size_t i = 0; i < cg->prog->struct_count; ++i) {
+        StructDecl *sd = &cg->prog->structs[i];
+        if (!sd->owned_value) continue;
+        const char *p = private_prefix(cg);
+        int n = (int)sd->name.len;
+        const char *name = sd->name.data;
+        fprintf(cg->out, "typedef %.*s %srecord_%.*s;\n", n, name, p, n, name);
+        fprintf(cg->out, "static inline %srecord_%.*s %smove_record_%.*s(%srecord_%.*s *source) {\n",
+                p, n, name, p, n, name, p, n, name);
+        fprintf(cg->out, "    %srecord_%.*s value = *source;\n    *source = (%srecord_%.*s){0};\n",
+                p, n, name, p, n, name);
+        fputs("    return value;\n}\n\n", cg->out);
     }
 }
 
@@ -2915,13 +2995,181 @@ static bool cg_mersenne_modmul(Codegen *cg, Expr *e, Expr **value,
     return true;
 }
 
-static void emit_owned_send_helper(FILE *out) {
-    fputs("static inline void __forge_send_owned_string(fr_process_t *dst, int tag, const char **source) {\n"
+static void emit_private_source(Codegen *cg, const char *source) {
+    const char *marker;
+    while ((marker = strstr(source, "__forge_")) != NULL) {
+        fwrite(source, 1, (size_t)(marker - source), cg->out);
+        fputs(private_prefix(cg), cg->out);
+        source = marker + strlen("__forge_");
+    }
+    fputs(source, cg->out);
+}
+
+static void emit_index_helpers(Codegen *cg) {
+    if (cg->prog->needs_string_index || cg->prog->needs_opaque_index)
+        fputs("#include \"forge/string.h\"\n", cg->out);
+    if (cg->prog->needs_opaque_index)
+        emit_private_source(cg,
+            "static inline int64_t __forge_index_words(const void *p, int64_t i) {\n"
+            "    return ((const int64_t *)p)[i];\n"
+            "}\n"
+            "#define __forge_index_opaque(p,i) _Generic((p), "
+            "char *: fr_str_char_at, const char *: fr_str_char_at, default: __forge_index_words)"
+            "((const void *)(uintptr_t)(p), (i))\n");
+}
+
+static void emit_capture_helper(Codegen *cg) {
+    const char *source = "#include <stddef.h>\n"
+          "typedef struct {\n"
+          "    const char *text;\n"
+          "    size_t field, length;\n"
+          "} __forge_capture;\n"
+          "typedef struct __forge_capture_field {\n"
+          "    size_t offset; const struct __forge_capture_field *children; size_t count;\n"
+          "} __forge_capture_field;\n"
+          "static void __forge_collect_strings(const char *frame, size_t base, const __forge_capture_field *fields,\n"
+          "                                    size_t count, __forge_capture *captures, size_t *used) {\n"
+          "    for (size_t i = 0; i < count; ++i) {\n"
+          "        size_t offset = base + fields[i].offset;\n"
+          "        if (fields[i].children) __forge_collect_strings(frame, offset, fields[i].children, fields[i].count, captures, used);\n"
+          "        else captures[(*used)++] = (__forge_capture){*(const char *const *)(frame + offset), offset, 0};\n"
+          "    }\n"
+          "}\n"
+          "static int __forge_capture_cmp(const void *a, const void *b) {\n"
+          "    uintptr_t x = (uintptr_t)((const __forge_capture *)a)->text;\n"
+          "    uintptr_t y = (uintptr_t)((const __forge_capture *)b)->text;\n"
+          "    return (x > y) - (x < y);\n"
+          "}\n"
+          "static inline void *__forge_capture_strings(void *frame, size_t *bytes,\n"
+          "                                           const __forge_capture_field *fields, size_t roots, size_t count) {\n"
+          "    __forge_capture local[8], *captures = local;\n"
+          "    if (count > sizeof(local) / sizeof(local[0])) {\n"
+          "        if (count > SIZE_MAX / sizeof(*captures)) abort();\n"
+          "        captures = malloc(count * sizeof(*captures));\n"
+          "        if (!captures) abort();\n"
+          "    }\n"
+          "    size_t used = 0;\n"
+          "    __forge_collect_strings(frame, 0, fields, roots, captures, &used);\n"
+          "    if (count > 1) qsort(captures, count, sizeof(*captures), __forge_capture_cmp);\n"
+          "    size_t total = *bytes;\n"
+          "    for (size_t i = 0; i < count; i++) {\n"
+          "        if (!captures[i].text || (i && captures[i].text == captures[i-1].text)) continue;\n"
+          "        size_t length = strlen(captures[i].text) + 1;\n"
+          "        if (length > SIZE_MAX - total) abort();\n"
+          "        total += length;\n"
+          "        captures[i].length = length;\n"
+          "    }\n"
+          "    if (total > *bytes) {\n"
+          "        frame = realloc(frame, total);\n"
+          "        if (!frame) abort();\n"
+          "        char *next = (char *)frame + *bytes;\n"
+          "        const char *copy = NULL;\n"
+          "        for (size_t i = 0; i < count; i++) {\n"
+          "            if (!captures[i].text) continue;\n"
+          "            if (captures[i].length) {\n"
+          "                copy = memcpy(next, captures[i].text, captures[i].length);\n"
+          "                next += captures[i].length;\n"
+          "            }\n"
+          "            *(const char **)((char *)frame + captures[i].field) = copy;\n"
+          "        }\n"
+          "        *bytes = total;\n"
+          "    }\n"
+          "    if (captures != local) free(captures);\n"
+          "    return frame;\n"
+          "}\n";
+    emit_private_source(cg, source);
+}
+
+static void emit_ownership_helpers(Codegen *cg) {
+    if (cg->prog->process_count)
+        emit_private_source(cg, "static inline const char *__forge_message_text(const fr_msg_t *msg) {\n"
+          "    size_t n = msg->payload_size;\n"
+          "    const char *payload = msg->payload;\n"
+          "    return payload && n && n <= PTRDIFF_MAX && memchr(payload, 0, n) == payload + n - 1 ? payload : NULL;\n"
+          "}\n"
+          "static inline int __forge_receive_string(fr_coro_t *coro, fr_msg_t *msg) {\n"
+          "    size_t n = msg->payload_size;\n"
+          "    const char *payload = __forge_message_text(msg);\n"
+          "    if (!payload) {\n"
+          "        fr_msg_free_payload(msg);\n"
+          "        fputs(\"forge: recv_string expected a string message\\n\", stderr);\n"
+          "        return 0;\n"
+          "    }\n"
+          "    char *copy = fr_arena_alloc(fr_coro_get_arena(coro), n, 1);\n"
+          "    if (copy) memcpy(copy, payload, n);\n"
+          "    fr_msg_free_payload(msg);\n"
+          "    if (!copy) { fputs(\"forge: recv_string out of memory\\n\", stderr); return 0; }\n"
+          "    msg->payload = copy;\n"
+          "    return 1;\n"
+          "}\n\n");
+    emit_private_source(cg, "static inline const char *__forge_move_string(const char **source) {\n"
+          "    const char *value = *source;\n"
+          "    *source = NULL;\n"
+          "    return value;\n"
+          "}\n\n"
+          "static inline void __forge_send_owned_string(fr_process_t *dst, int tag, const char **source) {\n"
           "    char *payload = fr_own_clone(*source);\n"
           "    if (*source && !payload) { fputs(\"forge: owned message allocation failed\\n\", stderr); abort(); }\n"
           "    *source = NULL;\n"
           "    fr_send_move(dst, tag, payload);\n"
-          "}\n\n", out);
+          "}\n\n");
+}
+
+static void emit_receive_handler(Codegen *cg, ProcessDecl *proc) {
+    const char *prefix = private_prefix(cg);
+    Param *param = &proc->receive_param;
+    char handle[sizeof(cg->private_prefix) + 8];
+    snprintf(handle, sizeof(handle), "%sproc", prefix);
+    fputs("#ifndef FR_HAS_MESSAGE_HANDLERS\n"
+          "#error \"on receive requires a Forge runtime with message handler support\"\n"
+          "#endif\n", cg->out);
+    fprintf(cg->out, "static void %shandler%zu(fr_process_t *%s, const fr_msg_t *%smsg) {\n",
+            prefix, cg->process_index, handle, prefix);
+    cg_begin_function(cg);
+    cg_push_params(cg, param);
+    cg->indent = 1;
+    if (param->type.kind == TY_STRING) {
+        cg_line(cg, "const char *%.*s = %smessage_text(%smsg);", (int)param->name.len, param->name.data, prefix, prefix);
+        cg_line(cg, "if (!%.*s) { fputs(\"forge: handler expected a string message\\n\", stderr); return; }",
+                (int)param->name.len, param->name.data);
+    } else {
+        cg_indent(cg);
+        c_type_name(cg->out, param->type);
+        fprintf(cg->out, " %.*s = %smsg->value%s;\n", (int)param->name.len, param->name.data, prefix,
+                param->type.kind == TY_BOOL ? " != 0" : "");
+    }
+    emit_stmts(cg, proc->on_receive->first, handle, false);
+    cg->indent = 0;
+    fputs("}\n\n", cg->out);
+}
+
+static void emit_library_guard(FILE *out, ForgeStr lib) {
+    /* Preserve the existing guard for lowercase library names. */
+    for (size_t i = 0; i < lib.len; ++i) {
+        if (lib.data[i] >= 'A' && lib.data[i] <= 'Z') {
+            fputs("FRLIBX_", out);
+            fwrite(lib.data, 1, lib.len, out);
+            fputs("_H", out);
+            return;
+        }
+    }
+    fputs("FRLIB_", out);
+    for (size_t i = 0; i < lib.len; ++i) {
+        char c = lib.data[i];
+        fputc(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c, out);
+    }
+    fputs("_H", out);
+}
+
+static void emit_library_declarations(FILE *out, LibraryDecl *lib) {
+    for (size_t i = 0; i < lib->fn_count; ++i) {
+        FnDecl *fn = &lib->functions[i];
+        c_type_name(out, fn->ret_type);
+        fputc(' ', out);
+        emit_library_symbol(out, lib->name, fn->name);
+        emit_parameters(out, fn->params);
+        fputs(";\n", out);
+    }
 }
 
 void codegen_emit_library(Program *prog, FILE *out_c, FILE *out_h, const char *runtime_include) {
@@ -2930,46 +3178,33 @@ void codegen_emit_library(Program *prog, FILE *out_c, FILE *out_h, const char *r
         exit(1);
     }
     LibraryDecl *lib = &prog->library;
-    /* Heap-allocated: a fixed buffer would silently truncate (and so collide)
-     * on a long library name. */
-    if (lib->name.len > SIZE_MAX - 16) forge_die("library name too large");
-    size_t guard_cap = lib->name.len + 16;
-    char *guard = (char *)malloc(guard_cap);
-    if (!guard) forge_die("out of memory");
-    snprintf(guard, guard_cap, "FRLIB_%.*s_H", (int)lib->name.len, lib->name.data);
-    for (char *p = guard; *p; p++) {
-        if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A');
-    }
-
     if (!out_h && !out_c) {
-        free(guard);
         fprintf(stderr, "forge: library mode requires header or C output\n");
         exit(1);
     }
 
     if (out_h) {
-        fprintf(out_h, "#ifndef %s\n#define %s\n\n", guard, guard);
+        fputs("#ifndef ", out_h);
+        emit_library_guard(out_h, lib->name);
+        fputs("\n#define ", out_h);
+        emit_library_guard(out_h, lib->name);
+        fputs("\n\n", out_h);
         fprintf(out_h, "#include <stdint.h>\n\n");
-        for (size_t i = 0; i < lib->fn_count; i++) {
-            char sym[128];
-            forge_lib_mangle(sym, sizeof(sym), lib->name, lib->functions[i].name);
-            emit_fn_signature(out_h, sym, &lib->functions[i]);
-            fputs(";\n", out_h);
-        }
+        if (has_owned_records(prog)) emit_public_records(prog, out_h);
+        emit_library_declarations(out_h, lib);
         fprintf(out_h, "\n#endif\n");
     }
 
-    if (!out_c) {
-        free(guard);
-        return;
-    }
-    free(guard);
+    if (!out_c) return;
 
     fprintf(out_c, "// Generated by Forge compiler (library mode)\n");
     fprintf(out_c, "#include \"%s\"\n", runtime_include);
     fputs("#include \"forge/io.h\"\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n", out_c);
     fputs("#include \"forge/ownership.h\"\n", out_c);
-    emit_owned_send_helper(out_c);
+    Codegen cg = { .out = out_c, .prog = prog,
+                   .imports = lib->imports, .import_count = lib->import_count };
+    emit_index_helpers(&cg);
+    emit_ownership_helpers(&cg);
     emit_arithmetic_helpers(out_c);
     for (size_t i = 0; i < lib->import_count; i++) {
         const char *hdr = forge_std_header(lib->imports[i]);
@@ -2978,15 +3213,19 @@ void codegen_emit_library(Program *prog, FILE *out_c, FILE *out_h, const char *r
     }
     emit_print_auto_macro(out_c);
     fputs("\n", out_c);
+    if (has_owned_records(prog)) {
+        emit_structs(prog, out_c, NULL);
+        emit_record_moves(&cg);
+        emit_extern_signatures(prog, out_c);
+    }
 
-    Codegen cg = { .out = out_c, .prog = prog,
-                   .imports = lib->imports, .import_count = lib->import_count };
     cg_build_symbols(&cg);
+    emit_library_declarations(out_c, lib);
     for (size_t i = 0; i < lib->fn_count; i++) {
         FnDecl *fn = &lib->functions[i];
         char sym[128];
         forge_lib_mangle(sym, sizeof(sym), lib->name, fn->name);
-        emit_fn_signature(out_c, sym, fn);
+        emit_fn_signature(out_c, forge_str(sym), fn);
         fputs(" {\n", out_c);
         cg.indent = 1;
         cg_begin_function(&cg);
@@ -2999,7 +3238,6 @@ void codegen_emit_library(Program *prog, FILE *out_c, FILE *out_h, const char *r
         cg.indent = 0;
         fputs("}\n\n", out_c);
     }
-    free(cg.moved_locals);
     free(cg.locals);
     cg_free_symbols(&cg);
 }
@@ -3014,7 +3252,8 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
     fputs("#include \"forge/io.h\"\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n", out);
     fputs("#include \"forge/os.h\"\n", out);
     fputs("#include \"forge/ownership.h\"\n", out);
-    emit_owned_send_helper(out);
+    emit_index_helpers(&cg);
+    emit_ownership_helpers(&cg);
     emit_arithmetic_helpers(out);
     fputs("#include \"forge/event.h\"\n", out);
     emit_import_headers(prog, out);
@@ -3023,30 +3262,18 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
 
     emit_consts(prog, out);
 
-    emit_structs(prog, out);
+    emit_structs(prog, out, NULL);
+    emit_record_moves(&cg);
     emit_enums(prog, out);
 
-    for (size_t i = 0; i < prog->fn_count; i++) {
-        FnDecl *fn = &prog->functions[i];
-        if (fn->is_extern) {
-            fputs("extern ", out);
-            char *fn_name = forge_strdup(fn->name);
-            if (!fn_name) forge_die("out of memory");
-            emit_fn_signature(out, fn_name, fn);
-            free(fn_name);
-            fputs(";\n", out);
-        }
-    }
+    emit_extern_signatures(prog, out);
     fputs("\n", out);
 
     for (size_t i = 0; i < prog->fn_count; i++) {
         FnDecl *fn = &prog->functions[i];
         if (fn->is_extern) continue;
         fputs("static ", out);
-        char *fn_name = forge_strdup(fn->name);
-        if (!fn_name) forge_die("out of memory");
-        emit_fn_signature(out, fn_name, fn);
-        free(fn_name);
+        emit_fn_signature(out, fn->name, fn);
         fputs(";\n", out);
     }
     fputs("\n", out);
@@ -3054,30 +3281,33 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
     for (size_t i = 0; i < prog->module_count; i++) {
         FileModule *mod = &prog->modules[i];
         for (size_t j = 0; j < mod->fn_count; j++) {
-            char sym[128];
-            forge_mod_mangle(sym, sizeof(sym), mod->name, mod->functions[j].name);
             fputs("static ", out);
-            emit_fn_signature(out, sym, &mod->functions[j]);
+            emit_module_signature(&cg, mod->name, &mod->functions[j]);
             fputs(";\n", out);
         }
     }
     fputs("\n", out);
 
+    for (size_t i = 0; i < prog->process_count; i++)
+        fprintf(out, "static fr_process_t *%sp%zu;\n", private_prefix(&cg), i);
     for (size_t i = 0; i < prog->process_count; i++) {
         ProcessDecl *proc = &prog->processes[i];
+        cg.process_index = i;
+        for (size_t j = 0; j < proc->coro_count; j++) {
+            coro_spawn_signature(&cg, &proc->coros[j]);
+            fputs(";\n", out);
+        }
         for (size_t j = 0; j < proc->coro_count; j++) {
             emit_coro_fn(&cg, &proc->coros[j]);
         }
+        if (proc->has_receive) emit_receive_handler(&cg, proc);
     }
 
     for (size_t i = 0; i < prog->fn_count; i++) {
         FnDecl *fn = &prog->functions[i];
         if (fn->is_extern) continue;
         fputs("static ", out);
-        char *fn_name = forge_strdup(fn->name);
-        if (!fn_name) forge_die("out of memory");
-        emit_fn_signature(out, fn_name, fn);
-        free(fn_name);
+        emit_fn_signature(out, fn->name, fn);
         fputs(" {\n", out);
         cg.indent = 1;
         cg_begin_function(&cg);
@@ -3097,9 +3327,7 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
         for (size_t j = 0; j < mod->fn_count; j++) {
             FnDecl *fn = &mod->functions[j];
             fputs("static ", out);
-            char sym[128];
-            forge_mod_mangle(sym, sizeof(sym), mod->name, fn->name);
-            emit_fn_signature(out, sym, fn);
+            emit_module_signature(&cg, mod->name, fn);
             fputs(" {\n", out);
             cg.indent = 1;
             cg_begin_function(&cg);
@@ -3119,10 +3347,13 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
     for (size_t i = 0; i < prog->process_count; i++) {
         ProcessDecl *pd = &prog->processes[i];
         if (!pd->body.first) continue;
-        fprintf(out, "static void %.*s_init(fr_process_t *proc) {\n", (int)pd->name.len, pd->name.data);
+        char proc_arg[sizeof(cg.private_prefix) + 8];
+        snprintf(proc_arg, sizeof(proc_arg), "%sproc", private_prefix(&cg));
+        fprintf(out, "static void %.*s_init(fr_process_t *%s) {\n", (int)pd->name.len, pd->name.data, proc_arg);
         cg.indent = 1;
         cg_begin_function(&cg);
-        emit_stmts(&cg, pd->body.first, "proc", false);
+        cg.process_index = i;
+        emit_stmts(&cg, pd->body.first, proc_arg, false);
         cg.indent = 0;
         fputs("}\n\n", out);
     }
@@ -3140,7 +3371,6 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
         cg_line(&cg, "return 0;");
         cg.indent = 0;
         fputs("}\n", out);
-        free(cg.moved_locals);
         free(cg.locals);
         cg_free_symbols(&cg);
         return;
@@ -3151,7 +3381,6 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
 
     if (!entry) {
         fputs("int main(void) { return 0; }\n", out);
-        free(cg.moved_locals);
         free(cg.locals);
         cg_free_symbols(&cg);
         return;
@@ -3170,7 +3399,11 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
                 (int)pd->name.len, pd->name.data, (int)pd->name.len, pd->name.data);
         cg_line(&cg, "if (!proc_%.*s) { fprintf(stderr, \"forge: cannot create process\\n\"); fr_scheduler_destroy(sched); return 1; }",
                 (int)pd->name.len, pd->name.data);
+        if (pd->has_receive)
+            cg_line(&cg, "fr_process_set_message_handler(proc_%.*s, %shandler%zu);",
+                    (int)pd->name.len, pd->name.data, private_prefix(&cg), i);
         cg_line(&cg, "fr_scheduler_add_process(sched, proc_%.*s);", (int)pd->name.len, pd->name.data);
+        cg_line(&cg, "%sp%zu = proc_%.*s;", private_prefix(&cg), i, (int)pd->name.len, pd->name.data);
     }
 
     for (size_t i = 0; i < prog->supervisor_count; i++) {
@@ -3207,7 +3440,6 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
     cg_line(&cg, "return 0;");
     cg.indent = 0;
     fputs("}\n", out);
-    free(cg.moved_locals);
     free(cg.locals);
     cg_free_symbols(&cg);
 }

@@ -18,7 +18,9 @@ cmake --install build --prefix /tmp/forge-install
 
 ## 셀프 호스팅 검증 범위
 
-C로 작성한 stage0가 `bootstrap/compiler.fg`를 stage1으로 컴파일합니다. stage1이 같은 FG 원본을 C로 변환하고 C 도구 체인이 stage2 실행 파일을 만듭니다. stage2가 만든 stage3 컴파일러의 출력과 stage2 출력이 바이트 단위로 같은지 `forge-selfhost-verify`가 확인합니다. FG 컴파일러의 파싱, 코드 생성, 옵션 처리, 파일 처리, 네이티브 빌드 호출은 FG로 구현되어 있습니다. 최종 기계어 생성과 런타임은 C 도구 체인과 C 라이브러리를 사용합니다.
+C로 작성한 stage0가 `bootstrap/compiler.fg`를 stage1으로 컴파일합니다. stage1이 같은 FG 원본을 C로 변환하고 C 도구 체인이 stage2 실행 파일을 만듭니다. `forge-selfhost-verify`는 stage2와 stage3가 생성한 C 소스가 바이트 단위로 일치하는지 확인합니다.
+
+FG 컴파일러는 FG로 파싱, 코드 생성, 옵션 처리와 네이티브 빌드 호출을 구현합니다. 두 컴파일러는 일반 출력 파일을 교체하는 코드를 공유합니다. `forge-fg`는 C 생성이나 링킹에 성공한 뒤에만 기존 파일을 교체합니다. 컴파일러 자체를 다시 빌드할 때 사용하는 `compiler_output` 모듈은 컴파일러 SDK에 포함됩니다.
 
 stage2/설치된 `forge-fg`도 기본적으로 실행 파일을 만듭니다. `--emit-c` 또는 `.c` 출력 경로를 사용하면 C만 출력합니다. `--cc`, `--forge-root`, `--lib-dir`, `--keep-temp`, `--help`, `--version`을 지원합니다. C 컴파일러 호출은 셸을 거치지 않는 argv 방식이며, 컴파일러 실패 코드를 전달하고 임시 파일을 정리합니다.
 

@@ -26,3 +26,40 @@ jobs:
           "$RUNNER_TEMP/forge-external/bin/hello"
           "$RUNNER_TEMP/forge-external/sdk_runtime"
           "$RUNNER_TEMP/forge-external/sdk_std"
+  native-sdk:
+    name: Native SDK (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-python git
+      - name: Build native SDK and run driver regressions
+        shell: ${{ runner.os == 'Windows' && 'msys2 {0}' || 'bash' }}
+        run: |
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DFORGE_ENABLE_GPU=OFF -DFORGE_ENABLE_TLS=OFF
+          cmake --build build -j2
+          cmake --build build --target forge-selfhost-verify -j2
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^driver_regressions$'
+          python3 tests/compiler_test.py --forge "$PWD/build/bin/forge" --root "$PWD/build" --lib-dir "$PWD/build/lib" --cc cc \
+            CompilerRegressionTests.test_owned_record_moves_reject_copies_and_unsupported_layouts \
+            CompilerRegressionTests.test_owned_record_library_keeps_c_value_abi \
+            CompilerRegressionTests.test_private_owned_record_names_stay_out_of_library_headers \
+            CompilerRegressionTests.test_await_suspends_until_socket_is_readable \
+            CompilerRegressionTests.test_coroutine_frame_respects_block_arm_and_loop_scopes \
+            CompilerRegressionTests.test_coroutine_frame_bounds_additional_stack_storage \
+            CompilerRegressionTests.test_nested_receives_preserve_effects_and_resume_control_flow \
+            CompilerRegressionTests.test_on_receive_drains_fifo_and_snapshots_child_strings \
+            CompilerRegressionTests.test_receive_owned_string_between_processes \
+            CompilerRegressionTests.test_receive_string_rejects_scalar_and_respects_function_resolution
+          PYTHONUTF8=1 python3 tests/selfhost_test.py --forge "$PWD/build/bin/forge-stage2" --root "$PWD/build" --lib-dir "$PWD/build/lib" --cc cc \
+            SelfHostedCompilerTests.test_native_filesystem_module_resolves_platform_archive \
+            SelfHostedCompilerTests.test_native_output_uses_platform_effective_name

@@ -8,8 +8,30 @@
  * APIs do not expose a typed Forge AST. Never guess signatures from names. */
 #define UNKNOWN ((ForgeTypeKind)-1)
 #define FUNCTION_REFERENCE ((ForgeTypeKind)-2)
-typedef struct { ForgeStr name; ForgeType type; bool initialized, owned; } Local;
+/* Zero means unavailable. A positive rank is one plus the deepest enclosing
+ * loop in which every path wrote this binding. Joins take the minimum. */
+typedef uint16_t InitRank;
+typedef struct {
+    ForgeStr name;
+    ForgeType type;
+    InitRank initialized;
+    bool owned;
+    uint32_t shared; /* Active loan count for owners, one-based loan index for views. */
+} Local;
+typedef struct { size_t owner, view; } SharedLoan;
+typedef struct {
+    ForgeType type;
+    size_t epoch;
+    unsigned height; /* Zero while visiting the initializer. */
+} CheckedConstant;
 _Static_assert(offsetof(Local, name) == 0, "local index requires a leading name");
+_Static_assert(offsetof(StructDecl, name) == 0, "record index requires a leading name");
+typedef struct LoopFlow {
+    struct LoopFlow *parent;
+    size_t locals;
+    InitRank *breaks, *continues;
+    Expr **entry_reads;
+} LoopFlow;
 typedef struct {
     Program *program;
     ForgeStr module;
@@ -17,9 +39,17 @@ typedef struct {
     Local *locals;
     size_t count, capacity, scope_start;
     ForgeLocalIndex local_index;
+    ForgeLocalIndex record_index;
+    enum RecordState { RECORD_UNCHECKED, RECORD_VISITING, RECORD_VALUE } *record_states;
+    SharedLoan *loans;
+    size_t loan_count, loan_capacity;
     ForgeType result;
     unsigned loops, depth;
-    bool coroutine;
+    bool coroutine, reachable, in_const_value, library_body;
+    CheckedConstant *checked_constants;
+    size_t const_epoch;
+    unsigned const_peak;
+    LoopFlow *loop;
     ForgeConstIndex constants;
     ForgeFunctionIndex functions, library_functions;
     ForgeFunctionIndex *module_functions;
@@ -60,12 +90,20 @@ static Local *local(Check *c, ForgeStr name) {
     size_t i = forge_local_find(&c->local_index, c->locals, c->count, sizeof(*c->locals), name);
     return i == SIZE_MAX ? NULL : &c->locals[i];
 }
+static void truncate_scope(Check *c, size_t count) {
+    while (c->loan_count && c->loans[c->loan_count - 1].view >= count) {
+        size_t owner = c->loans[--c->loan_count].owner;
+        --c->locals[owner].shared;
+    }
+    forge_local_truncate(&c->local_index, count);
+    c->count = count;
+}
 static void declare(Check *c, ForgeStr name, ForgeType t, bool initialized, SourceSpan location) {
     size_t existing = forge_local_find(&c->local_index, c->locals, c->count, sizeof(*c->locals), name);
     if (existing != SIZE_MAX && existing >= c->scope_start)
         error(name, "duplicate declaration of");
     c->locals = forge_array_reserve(c->locals, c->count, &c->capacity, sizeof(*c->locals), 16);
-    c->locals[c->count++] = (Local){name, t, initialized, false};
+    c->locals[c->count++] = (Local){.name = name, .type = t, .initialized = initialized ? c->loops + 1 : 0};
     forge_local_push(&c->local_index, name);
 }
 static FnDecl *resolve(Check *c, ForgeStr module, ForgeStr name) {
@@ -83,7 +121,72 @@ static FnDecl *resolve(Check *c, ForgeStr module, ForgeStr name) {
         fn = forge_function_index_get(&c->library_functions, name);
     return fn;
 }
-static ForgeType expression(Check *, Expr *);
+static StructDecl *owned_record(Check *c, ForgeType type, SourceSpan location, unsigned depth) {
+    size_t count = c->program->struct_count;
+    size_t index = forge_local_find(&c->record_index, c->program->structs, count, sizeof(StructDecl), type.struct_name);
+    if (index == SIZE_MAX) error(type.struct_name, "owned record requires a declared layout for");
+    StructDecl *record = &c->program->structs[index];
+    if (!c->record_states) c->record_states = forge_calloc_array(count, sizeof(*c->record_states));
+    if (c->record_states[index] == RECORD_VALUE) return record;
+    if (c->record_states[index] == RECORD_VISITING || depth >= 2000)
+        error(type.struct_name, "recursive or excessively nested owned record");
+    c->record_states[index] = RECORD_VISITING;
+    for (Field *f = record->fields; f; f = f->next) {
+        switch (f->type.kind) {
+        case TY_INT: case TY_BOOL: case TY_FLOAT: case TY_STRING: break;
+        case TY_STRUCT: {
+            StructDecl *child = owned_record(c, f->type, location, depth + 1);
+            if (child >= record) error(f->name, "owned record field requires a previously defined layout for");
+            break;
+        }
+        default: error(f->name, "owned record cannot contain pointer, void or opaque field");
+        }
+    }
+    c->record_states[index] = RECORD_VALUE;
+    return record;
+}
+typedef enum { USE_VALUE, USE_SHARED_READ, USE_FIELD_BASE, USE_MOVE } ExprUse;
+static ForgeType expression_mode(Check *, Expr *, ExprUse);
+static ForgeType expression(Check *c, Expr *e) { return expression_mode(c, e, USE_VALUE); }
+
+/* Each source use gets a fresh context. Within one initializer expansion,
+ * lexical bindings, move state, loans and loop-entry read tracking stay fixed.
+ * The initial declaration pass also shares one context, before any locals exist. */
+static ForgeType constant_value(Check *c, ConstDecl *constant) {
+    bool nested = c->in_const_value;
+    c->in_const_value = true;
+    ForgeType type;
+    if (constant->value->kind <= EXPR_STRING) {
+        type = expression(c, constant->value);
+    } else {
+        size_t count = c->program->const_count;
+        if (!c->checked_constants)
+            c->checked_constants = forge_calloc_array(count, sizeof(*c->checked_constants));
+        if (!nested && ++c->const_epoch == 0) {
+            memset(c->checked_constants, 0, count * sizeof(*c->checked_constants));
+            c->const_epoch = 1;
+        }
+        CheckedConstant *entry = &c->checked_constants[constant - c->program->consts];
+        if (entry->epoch == c->const_epoch) {
+            if (!entry->height || entry->height > 2000 - c->depth)
+                forge_die("semantic expression nesting limit exceeded");
+            unsigned peak = c->depth + entry->height;
+            if (c->const_peak < peak) c->const_peak = peak;
+            type = entry->type;
+        } else {
+            entry->epoch = c->const_epoch;
+            entry->height = 0;
+            unsigned saved_peak = c->const_peak;
+            c->const_peak = c->depth;
+            type = expression(c, constant->value);
+            entry->type = type;
+            entry->height = c->const_peak - c->depth;
+            if (c->const_peak < saved_peak) c->const_peak = saved_peak;
+        }
+    }
+    c->in_const_value = nested;
+    return type;
+}
 static ForgeType signature_type(char code) {
     switch (code) {
     case 'v': return forge_type_void();
@@ -178,9 +281,10 @@ static void arguments(Check *c, ForgeStr name, Param *params, Expr **args, size_
         require(params->type,value,name,args[i]->span);
     }
 }
-static ForgeType call(Check *c, ForgeStr module, ForgeStr name, Expr **args, size_t count, SourceSpan location) {
+static ForgeType call(Check *c, Expr *site, ForgeStr module, ForgeStr name, Expr **args, size_t count, SourceSpan location) {
     if (!module.len && (forge_str_eq(name, forge_str("thread_spawn")) ||
                         forge_str_eq(name, forge_str("thread_spawn_indexed")))) {
+        if (c->loan_count) error(name, "cannot start threads during a shared borrow with");
         if (count != 2) error(name, "wrong argument count for");
         if (args[0]->kind != EXPR_IDENT || local(c, args[0]->as.ident))
             error(name, "requires a function identifier for");
@@ -208,19 +312,52 @@ static ForgeType call(Check *c, ForgeStr module, ForgeStr name, Expr **args, siz
         if (!fn && !module.len) fn = resolve(c, forge_str(""), name);
     }
     if (fn) {
+        if (c->loan_count) error(name, "unknown effects during shared borrow in call to");
         arguments(c, name, fn->params, args, count, fn, module, location);
         return fn->ret_type;
+    }
+    if (!module.len && forge_str_eq(name, forge_str("recv_string"))) {
+        if (!c->coroutine) error(name, "requires coroutine context for");
+        if (c->loan_count) error(name, "cannot receive during a shared borrow with");
+        if (count) error(name, "wrong argument count for");
+        free(args);
+        site->kind = EXPR_RECV;
+        return site->type = forge_type_string();
+    }
+    if (!module.len && forge_str_eq(name, forge_str("process_self"))) {
+        if (!c->process) error(name, "requires a process context for");
+        if (count != 0) error(name, "wrong argument count for");
+        return forge_type_int();
+    }
+    if (!module.len && forge_str_eq(name, forge_str("process_id"))) {
+        if (!c->process) error(name, "requires a process context for");
+        if (count != 1 || args[0]->kind != EXPR_IDENT)
+            error(name, "requires a declared process name for");
+        for (size_t i = 0; i < c->program->process_count; i++)
+            if (forge_str_eq(c->program->processes[i].name, args[0]->as.ident))
+                return forge_type_int();
+        error_at(args[0]->span, args[0]->as.ident, "unknown process");
     }
     bool builtin = !module.len && (forge_str_eq(name, forge_str("println")) ||
         forge_str_eq(name, forge_str("print")) || forge_str_eq(name, forge_str("print_int")) ||
         forge_str_eq(name, forge_str("print_str")) || forge_str_eq(name, forge_str("eprint")) ||
         forge_str_eq(name, forge_str("eprintln")));
+    if (c->loan_count && !(builtin && forge_str_eq(name, forge_str("println")))) {
+        /* Approve the actual SDK target in the emitting unit. An unqualified
+         * name alone could resolve to a linked native function. */
+        const char *target = !module.len ? forge_std_c_name(name,
+            c->library_body ? c->program->library.imports : c->program->imports,
+            c->library_body ? c->program->library.import_count : c->program->import_count) : NULL;
+        if (!target || (!builtin && strcmp(target, "fr_str_len") && strcmp(target, "fr_str_char_at") &&
+                        strcmp(target, "fr_str_eq") && strcmp(target, "fr_str_contains")))
+            error(name, "unknown or invalidating effects during shared borrow in call to");
+    }
     if (standard || builtin) {
         bool scalar_print = builtin && forge_str_eq(name,forge_str("println"));
         size_t expected = builtin ? 1 : strlen(standard->signature) - 1;
         if (!scalar_print && count != expected) error(name, "wrong argument count for");
         for (size_t i=0; i<count; ++i) {
-            ForgeType value=expression(c,args[i]);
+            ForgeType value=expression_mode(c,args[i],USE_SHARED_READ);
             if (value.kind==TY_VOID) error_at(args[i]->span,name,"void argument for");
             if (value.kind==FUNCTION_REFERENCE)
                 error_at(args[i]->span,name,"function reference is not a scalar argument for");
@@ -249,10 +386,11 @@ static ForgeType call(Check *c, ForgeStr module, ForgeStr name, Expr **args, siz
     }
     return unknown();
 }
-static ForgeType expression(Check *c, Expr *e) {
+static ForgeType expression_mode(Check *c, Expr *e, ExprUse use) {
     SourceSpan location = e ? (e->focus.file ? e->focus : e->span) : (SourceSpan){0};
     if (!e) return forge_type_void();
     if (++c->depth > 2000) forge_die("semantic expression nesting limit exceeded");
+    if (c->in_const_value && c->const_peak < c->depth) c->const_peak = c->depth;
     ForgeType t = unknown();
     switch (e->kind) {
     case EXPR_INT: t = forge_type_int(); break;
@@ -262,23 +400,36 @@ static ForgeType expression(Check *c, Expr *e) {
     case EXPR_IDENT: {
         Local *l = local(c, e->as.ident);
         if (l) {
-            if (!l->initialized) error(e->as.ident, l->owned ? "use of moved owned value" : "uninitialized value");
+            if (use != USE_SHARED_READ && l->shared)
+                error(e->as.ident, "shared borrow only permits reading");
+            if (c->reachable && !l->initialized)
+                error(e->as.ident, l->owned ? "use of moved owned value" : "uninitialized value");
+            if (l->owned && l->type.kind == TY_STRUCT && use != USE_FIELD_BASE && use != USE_MOVE)
+                error(e->as.ident, "implicit copy of owned record");
+            if (c->reachable && l->owned) {
+                size_t index = (size_t)(l - c->locals);
+                unsigned depth = c->loops;
+                for (LoopFlow *loop = c->loop; loop && l->initialized <= depth; loop = loop->parent, --depth) {
+                    if (!loop->entry_reads)
+                        loop->entry_reads = forge_calloc_array(loop->locals, sizeof(*loop->entry_reads));
+                    if (!loop->entry_reads[index]) loop->entry_reads[index] = e;
+                }
+            }
             t = l->type; break;
         }
         ConstDecl *constant = forge_const_index_get(&c->constants, e->as.ident);
         if (constant) {
-            /* Recheck in this caller's context: constant initializers may refer
-             * to names shadowed by live locals. Do not memoize their types. */
-            t = expression(c, constant->value); goto done;
+            t = constant_value(c, constant);
+            goto done;
         }
         /* Function identifiers are accepted as callback references. */
         if (resolve(c, c->module, e->as.ident) || resolve(c, forge_str(""), e->as.ident)) { t.kind=FUNCTION_REFERENCE; break; }
         error(e->as.ident, "unknown value"); break;
     }
     case EXPR_CALL:
-        t = call(c, forge_str(""), e->as.call.name, e->as.call.args, e->as.call.arg_count, location); break;
+        t = call(c, e, forge_str(""), e->as.call.name, e->as.call.args, e->as.call.arg_count, location); break;
     case EXPR_QUAL_CALL:
-        t = call(c, e->as.qual_call.module, e->as.qual_call.name, e->as.qual_call.args, e->as.qual_call.arg_count, location); break;
+        t = call(c, e, e->as.qual_call.module, e->as.qual_call.name, e->as.qual_call.args, e->as.qual_call.arg_count, location); break;
     case EXPR_BINARY: {
         ForgeType a = expression(c, e->as.binary.left), b = expression(c, e->as.binary.right);
         if (!numeric(a) || !numeric(b)) error(forge_str("operator"), "non-numeric operand for");
@@ -290,13 +441,19 @@ static ForgeType expression(Check *c, Expr *e) {
         break;
     }
     case EXPR_RECV:
+        if (c->loan_count) error(forge_str("recv"), "cannot receive during a shared borrow with");
         if (!c->coroutine) error(forge_str("recv"), "requires coroutine context for");
-        t = forge_type_int(); break;
+        t = e->type; break;
     case EXPR_INDEX: {
-        ForgeType base = expression(c, e->as.index.base);
+        ForgeType base = expression_mode(c, e->as.index.base, USE_SHARED_READ);
         require(forge_type_int(), expression(c, e->as.index.index), forge_str("index"), e->as.index.index->span);
         if (base.kind != TY_STRING && base.kind != TY_PTR && base.kind != UNKNOWN)
             error(forge_str("index"), "invalid base for");
+        /* A shared constant initializer can resolve its names differently at
+         * each use. Its checked context is never a permanent type annotation. */
+        e->as.index.base_kind = c->in_const_value ? UNKNOWN : base.kind;
+        if (e->as.index.base_kind == TY_STRING) c->program->needs_string_index = true;
+        if (e->as.index.base_kind == UNKNOWN) c->program->needs_opaque_index = true;
         t = forge_type_int(); break;
     }
     case EXPR_FIELD: {
@@ -304,7 +461,7 @@ static ForgeType expression(Check *c, Expr *e) {
         if (e->as.field.base->kind == EXPR_IDENT &&
             !local(c, e->as.field.base->as.ident) &&
             resolve(c, e->as.field.base->as.ident, e->as.field.field)) { t.kind=FUNCTION_REFERENCE; break; }
-        ForgeType base = expression(c, e->as.field.base);
+        ForgeType base = expression_mode(c, e->as.field.base, USE_FIELD_BASE);
         if (base.kind == UNKNOWN) break;
         if (base.kind != TY_STRUCT) error(e->as.field.field, "field access on non-struct");
         bool found = false;
@@ -313,110 +470,179 @@ static ForgeType expression(Check *c, Expr *e) {
                 for (Field *f = c->program->structs[i].fields; f; f = f->next)
                     if (forge_str_eq(f->name, e->as.field.field)) { t = f->type; found = true; }
         if (!found) error(e->as.field.field, "unknown field");
+        if (t.kind == TY_STRUCT && use != USE_FIELD_BASE) {
+            Expr *root = e->as.field.base;
+            while (root->kind == EXPR_FIELD) root = root->as.field.base;
+            Local *owner = root->kind == EXPR_IDENT ? local(c, root->as.ident) : NULL;
+            if (owner && owner->owned) error(e->as.field.field, "cannot extract subrecord from owned record");
+        }
         break;
     }
     case EXPR_MOVE:
-        error(forge_str("move"), "ownership move expressions require unsupported ownership result types; use send-move for"); break;
+        error(forge_str("move"), "unsupported ownership move outside an owned declaration or string send for"); break;
     }
 done:
+    if (c->coroutine && !c->in_const_value) e->type = t;
     --c->depth;
     return t;
 }
 static void block(Check *, Block *);
 enum { FLOW_NEXT=1, FLOW_RETURN=2, FLOW_BREAK=4, FLOW_CONTINUE=8 };
-static unsigned flow_block(Block *, unsigned);
-static bool *snapshot(Check *c) {
-    if (c->count >= SIZE_MAX / sizeof(bool)) forge_die("too many semantic locals");
-    bool *state = malloc((c->count + 1) * sizeof(bool));
+static ForgeType consume_owned(Check *c, Expr *source, ForgeType target, ForgeStr operation, SourceSpan location) {
+    ForgeType value = expression_mode(c, source, USE_MOVE);
+    Local *binding = source->kind == EXPR_IDENT ? local(c, source->as.ident) : NULL;
+    if (!binding || !binding->owned || !compatible(target, value))
+        error(operation, target.kind == TY_STRING ? "move requires a named owned string for"
+                                                  : "move requires a named owned record of matching type for");
+    binding->initialized = 0;
+    return value;
+}
+static InitRank *snapshot(Check *c, size_t count) {
+    InitRank *state = malloc((count ? count : 1) * sizeof(*state));
     if (!state) forge_die("out of memory");
-    for (size_t i = 0; i < c->count; ++i) state[i] = c->locals[i].initialized;
+    for (size_t i = 0; i < count; ++i) state[i] = c->locals[i].initialized;
     return state;
 }
-static void restore(Check *c, bool *state, size_t count) {
-    for (size_t i = 0; i < count; ++i) c->locals[i].initialized = state[i];
+/* The null snapshot is an unreachable edge, including in a scope with no bindings. */
+static void collect_edge(Check *c, InitRank **joined, size_t count) {
+    if (!c->reachable) return;
+    if (!*joined) { *joined = snapshot(c, count); return; }
+    for (size_t i = 0; i < count; ++i)
+        if (c->locals[i].initialized < (*joined)[i]) (*joined)[i] = c->locals[i].initialized;
+}
+static void enter_edge(Check *c, const InitRank *state, size_t count) {
+    c->reachable = state != NULL;
+    if (state)
+        for (size_t i = 0; i < count; ++i) c->locals[i].initialized = state[i];
 }
 static void condition(Check *c, Expr *e) {
     SourceSpan location = e ? e->span : (SourceSpan){0};
     if (e && !numeric(expression(c, e))) error(forge_str("condition"), "non-numeric");
 }
+static int literal_truth(Expr *);
+static void statement(Check *, Stmt *);
+static void check_loop(Check *c, Expr *cond, Block *body, Stmt *step) {
+    LoopFlow loop = {.parent = c->loop, .locals = c->count};
+    size_t count = loop.locals;
+    int truth = literal_truth(cond);
+    c->loop = &loop;
+    ++c->loops;
+    condition(c, cond);
+    if (truth != 1) collect_edge(c, &loop.breaks, count); /* zero iterations */
+    if (!truth) c->reachable = false;
+    block(c, body);
+    collect_edge(c, &loop.continues, count);
+    enter_edge(c, loop.continues, count);
+    if (step) statement(c, step);
+    if (c->reachable) {
+        for (size_t i = 0; i < count; ++i) {
+            if (c->locals[i].initialized) continue;
+            Expr *use = loop.entry_reads ? loop.entry_reads[i] : NULL;
+            if (use)
+                error_at(use->focus.file ? use->focus : use->span, use->as.ident, "use of moved owned value");
+            /* A break which inherits the entry value may run on a later iteration. */
+            if (loop.breaks && loop.breaks[i] <= c->loops) loop.breaks[i] = 0;
+        }
+        if (truth != 1) collect_edge(c, &loop.breaks, count); /* condition becomes false */
+    }
+    enter_edge(c, loop.breaks, count);
+    for (size_t i = 0; i < count; ++i)
+        if (c->locals[i].initialized > c->loops) c->locals[i].initialized = c->loops;
+    --c->loops;
+    c->loop = loop.parent;
+    free(loop.entry_reads);
+    free(loop.continues);
+    free(loop.breaks);
+}
 static void statement(Check *c, Stmt *s) {
     SourceSpan location = s->focus.file ? s->focus : s->span;
     switch (s->kind) {
-    case STMT_LET:
-        if (s->as.let.init) require(s->as.let.type, expression(c, s->as.let.init), s->as.let.name, s->as.let.init->span);
-        if (s->as.let.owned_ && (s->as.let.type.kind!=TY_STRING || !s->as.let.init))
-            error(s->as.let.name,"owned bindings require initialized strings for");
+    case STMT_LET: {
+        Expr *init = s->as.let.init;
+        bool owned_struct = s->as.let.owned_ && s->as.let.type.kind == TY_STRUCT;
+        if (s->as.let.owned_ && (!init || (s->as.let.type.kind != TY_STRING && !owned_struct)))
+            error(s->as.let.name,"owned bindings require initialized strings or declared value records for");
+        if (owned_struct) owned_record(c, s->as.let.type, location, 0)->owned_value = true;
+        size_t owner = SIZE_MAX;
+        if (s->as.let.borrowed_) {
+            Local *source = init && init->kind == EXPR_IDENT ? local(c, init->as.ident) : NULL;
+            if (!source || source->type.kind != TY_STRING || (!source->owned && !source->shared) ||
+                s->as.let.type.kind != TY_STRING)
+                error(s->as.let.name, "shared borrow requires a named owned or borrowed string for");
+            expression_mode(c, init, USE_SHARED_READ);
+            owner = source->owned ? (size_t)(source - c->locals) : c->loans[source->shared - 1].owner;
+        } else if (init) {
+            ForgeType value = s->as.let.owned_ && init->kind == EXPR_MOVE
+                ? consume_owned(c, init->as.move_expr, s->as.let.type, s->as.let.name, init->span)
+                : expression(c, init);
+            if (owned_struct && value.kind == UNKNOWN)
+                error(s->as.let.name, "owned record requires an initializer with a known record type for");
+            if (init->kind == EXPR_MOVE) init->type = value;
+            require(s->as.let.type, value, s->as.let.name, init->span);
+        }
         declare(c, s->as.let.name, s->as.let.type, s->as.let.init != NULL, location);
-        c->locals[c->count-1].owned=s->as.let.owned_; break;
+        c->locals[c->count-1].owned=s->as.let.owned_;
+        if (owner != SIZE_MAX) {
+            if (c->loan_count == UINT32_MAX) forge_die("too many simultaneous shared loans");
+            c->loans = forge_array_reserve(c->loans, c->loan_count, &c->loan_capacity, sizeof(*c->loans), 4);
+            c->loans[c->loan_count++] = (SharedLoan){owner, c->count - 1};
+            ++c->locals[owner].shared;
+            c->locals[c->count - 1].shared = (uint32_t)c->loan_count;
+        }
+        break;
+    }
     case STMT_ASSIGN: {
         Local *l = local(c, s->as.assign.name);
         if (!l) error(s->as.assign.name, "assignment to unknown value");
-        require(l->type, expression(c, s->as.assign.value), s->as.assign.name, s->as.assign.value->span);
-        l->initialized = true; break;
+        if (l->shared) error(s->as.assign.name, "cannot overwrite during shared borrow of");
+        ForgeType value = expression(c, s->as.assign.value);
+        if (l->owned && l->type.kind == TY_STRUCT && value.kind == UNKNOWN)
+            error(s->as.assign.name, "owned record requires a value with a known record type for");
+        require(l->type, value, s->as.assign.name, s->as.assign.value->span);
+        l->initialized = c->loops + 1; break;
     }
     case STMT_EXPR: expression(c, s->as.expr); break;
-    case STMT_RETURN: require(c->result, expression(c, s->as.ret), forge_str("return"), s->as.ret ? s->as.ret->span : location); break;
+    case STMT_RETURN:
+        require(c->result, expression(c, s->as.ret), forge_str("return"), s->as.ret ? s->as.ret->span : location);
+        c->reachable = false; break;
     case STMT_IF: {
         condition(c, s->as.if_stmt.cond);
         size_t n = c->count;
-        bool *before = snapshot(c);
+        InitRank *before = NULL, *joined = NULL;
+        collect_edge(c, &before, n);
         block(c, s->as.if_stmt.then_br);
-        bool *then = snapshot(c);
-        restore(c, before, n);
+        bool then_next = c->reachable;
+        collect_edge(c, &joined, n);
+        enter_edge(c, before, n);
         if (s->as.if_stmt.else_br) block(c, s->as.if_stmt.else_br);
-        unsigned then_flow=flow_block(s->as.if_stmt.then_br,0);
-        unsigned else_flow=s->as.if_stmt.else_br ? flow_block(s->as.if_stmt.else_br,0) : FLOW_NEXT;
-        for (size_t i = 0; i < n; ++i) {
-            /* A moved handle on a break/continue path must survive until the
-             * surrounding loop join. Keeping those exits here is conservative
-             * for reads before the join, but never forgets a possible move. */
-            unsigned exits=c->locals[i].owned ? FLOW_NEXT|FLOW_BREAK|FLOW_CONTINUE : FLOW_NEXT;
-            bool then_next=(then_flow&exits)!=0,else_next=(else_flow&exits)!=0;
-            if (then_next && else_next) c->locals[i].initialized &= then[i];
-            else if (then_next) c->locals[i].initialized=then[i];
-            else if (!else_next) c->locals[i].initialized=before[i];
-        }
-        free(before); free(then); break;
+        bool else_next = c->reachable;
+        collect_edge(c, &joined, n);
+        enter_edge(c, joined, n);
+        /* Definite initialization requires both arms, but a known exiting
+         * arm still makes subsequent statements unreachable. */
+        int truth = literal_truth(s->as.if_stmt.cond);
+        if (truth >= 0) c->reachable = truth ? then_next : else_next;
+        free(before); free(joined); break;
     }
     case STMT_WHILE: {
-        condition(c, s->as.while_stmt.cond);
-        size_t n = c->count; bool *before = snapshot(c);
-        ++c->loops; block(c, s->as.while_stmt.body);
-        bool *after=snapshot(c); bool consumed=false;
-        for (size_t i=0;i<n;++i) consumed|=c->locals[i].owned && before[i] && !after[i];
-        if (consumed && (flow_block(s->as.while_stmt.body,0)&(FLOW_NEXT|FLOW_CONTINUE))) {
-            condition(c,s->as.while_stmt.cond);
-            block(c,s->as.while_stmt.body);
-        }
-        --c->loops;
-        for (size_t i=0;i<n;++i) c->locals[i].initialized=before[i] && after[i];
-        free(after); free(before); break;
+        check_loop(c, s->as.while_stmt.cond, s->as.while_stmt.body, NULL); break;
     }
     case STMT_FOR: {
         size_t outer = c->count;
         size_t saved_scope = c->scope_start; c->scope_start = outer;
         if (s->as.for_stmt.init) statement(c, s->as.for_stmt.init);
-        condition(c, s->as.for_stmt.cond);
-        size_t n = c->count; bool *before = snapshot(c);
-        ++c->loops; block(c, s->as.for_stmt.body);
-        if (s->as.for_stmt.step) statement(c, s->as.for_stmt.step);
-        bool *after=snapshot(c); bool consumed=false;
-        for (size_t i=0;i<n;++i) consumed|=c->locals[i].owned && before[i] && !after[i];
-        if (consumed && (flow_block(s->as.for_stmt.body,0)&(FLOW_NEXT|FLOW_CONTINUE))) {
-            condition(c,s->as.for_stmt.cond);
-            block(c,s->as.for_stmt.body);
-            if (s->as.for_stmt.step) statement(c,s->as.for_stmt.step);
-        }
-        --c->loops;
-        for (size_t i=0;i<n;++i) c->locals[i].initialized=before[i] && after[i];
-        free(after); free(before); forge_local_truncate(&c->local_index, outer); c->count = outer;
+        check_loop(c, s->as.for_stmt.cond, s->as.for_stmt.body, s->as.for_stmt.step);
+        truncate_scope(c, outer);
         c->scope_start = saved_scope; break;
     }
     case STMT_BREAK: case STMT_CONTINUE:
         if (!c->loops) error(forge_str("loop control"), "outside loop");
+        collect_edge(c, s->kind == STMT_BREAK ? &c->loop->breaks : &c->loop->continues, c->loop->locals);
+        c->reachable = false;
         break;
     case STMT_BLOCK: block(c, s->as.block); break;
     case STMT_SPAWN: {
+        if (c->loan_count) error(s->as.spawn.coro_name, "cannot spawn during a shared borrow with");
         CoroDecl *coro = NULL;
         if (c->process) for (size_t i = 0; i < c->process->coro_count; ++i)
             if (forge_str_eq(c->process->coros[i].name, s->as.spawn.coro_name)) coro = &c->process->coros[i];
@@ -427,44 +653,38 @@ static void statement(Check *c, Stmt *s) {
         ForgeType target=expression(c,s->as.send.target);
         if (target.kind!=TY_INT && target.kind!=TY_PTR && target.kind!=UNKNOWN)
             error_at(s->as.send.target->span,forge_str("send"),"send target requires an integer or pointer process handle for");
-        ForgeType value=expression(c,s->as.send.value);
         if (s->as.send.move_) {
-            if (s->as.send.value->kind!=EXPR_IDENT)
-                error(forge_str("send"),"send-move requires a named owned string for");
-            Local *binding=local(c,s->as.send.value->as.ident);
-            if (!binding || !binding->owned || value.kind!=TY_STRING)
-                error(forge_str("send"),"send-move requires a named owned string for");
-            binding->initialized=false;
-        } else if (value.kind!=TY_INT && value.kind!=TY_BOOL && value.kind!=UNKNOWN)
-            error_at(s->as.send.value->span,forge_str("send"),"ordinary send requires an integer value for");
+            consume_owned(c, s->as.send.value, forge_type_string(), forge_str("send"), location);
+        } else {
+            ForgeType value = expression(c, s->as.send.value);
+            if (value.kind!=TY_INT && value.kind!=TY_BOOL && value.kind!=UNKNOWN)
+                error_at(s->as.send.value->span,forge_str("send"),"ordinary send requires an integer value for");
+        }
         break;
     }
     case STMT_YIELD: case STMT_AWAIT:
         if (!c->coroutine) error(forge_str("suspension"), "requires coroutine context for");
+        if (c->loan_count) error(forge_str("suspension"), "shared borrow cannot cross");
         if (s->kind == STMT_AWAIT) expression(c, s->as.await_expr);
         break;
     case STMT_MATCH: {
         require(forge_type_int(), expression(c, s->as.match_stmt.scrutinee), forge_str("match"), s->as.match_stmt.scrutinee->span);
-        size_t n = c->count; bool *before = snapshot(c);
-        if (n >= SIZE_MAX / sizeof(bool)) forge_die("too many semantic locals");
-        bool *joined=malloc((n+1)*sizeof(bool));
-        if (!joined) forge_die("out of memory");
-        for (size_t i=0;i<n;++i) joined[i]=true;
-        bool exhaustive=false,continuing=false,owned_continuing=false;
+        size_t n = c->count;
+        InitRank *before = NULL, *joined = NULL;
+        collect_edge(c, &before, n);
+        bool exhaustive = false;
         for (MatchArm *a = s->as.match_stmt.arms; a; a = a->next) {
-            restore(c, before, n); block(c, a->body);
-            unsigned exits=flow_block(a->body,0);
-            continuing|=(exits&FLOW_NEXT)!=0;
-            owned_continuing|=(exits&(FLOW_NEXT|FLOW_BREAK|FLOW_CONTINUE))!=0;
-            for (size_t i=0;i<n;++i)
-                if (exits&(c->locals[i].owned ? FLOW_NEXT|FLOW_BREAK|FLOW_CONTINUE : FLOW_NEXT))
-                    joined[i]&=c->locals[i].initialized;
+            enter_edge(c, before, n);
+            block(c, a->body);
+            collect_edge(c, &joined, n);
             exhaustive|=a->wildcard;
             if (a->wildcard && a->next) error(forge_str("match"), "wildcard must be final in");
         }
-        for (size_t i=0;i<n;++i)
-            c->locals[i].initialized=(!exhaustive ? before[i]&&joined[i] :
-                (c->locals[i].owned ? owned_continuing : continuing) ? joined[i] : before[i]);
+        if (!exhaustive) {
+            enter_edge(c, before, n);
+            collect_edge(c, &joined, n);
+        }
+        enter_edge(c, joined, n);
         free(joined); free(before); break;
     }
     }
@@ -475,13 +695,13 @@ static void block(Check *c, Block *b) {
     size_t count = c->count;
     size_t saved_scope = c->scope_start; c->scope_start = count;
     for (Stmt *s = b->first; s; s = s->next) statement(c, s);
-    forge_local_truncate(&c->local_index, count); c->count = count;
+    truncate_scope(c, count);
     c->scope_start = saved_scope;
     --c->depth;
 }
 static void body(Check *c, Param *params, Block *b, ForgeType result) {
-    forge_local_truncate(&c->local_index, 0); c->count = 0; c->scope_start = 0;
-    c->loops = 0; c->result = result;
+    truncate_scope(c, 0); c->scope_start = 0;
+    c->loops = 0; c->reachable = true; c->result = result;
     for (Param *p = params; p; p = p->next) declare(c, p->name, p->type, true, p->span);
     if (b) for (Stmt *s=b->first; s; s=s->next) statement(c,s);
 }
@@ -542,7 +762,8 @@ static void functions(Check *c, FnDecl *fns, size_t count) {
     }
 }
 void forge_check_program(Program *p) {
-    Check c = {.program = p};
+    Check c = {.program = p, .const_epoch = 1};
+    c.record_index.count = p->struct_count;
     c.constants = forge_const_index_build(p->consts, p->const_count);
     c.functions = forge_function_index_build(p->functions, p->fn_count);
     if (p->library.present)
@@ -553,9 +774,15 @@ void forge_check_program(Program *p) {
      * must still block later modules and a same-named library in resolve(). */
     for (size_t i = 0; i < p->module_count; i++)
         c.module_functions[i] = forge_function_index_build(p->modules[i].functions, p->modules[i].fn_count);
+    c.in_const_value = true;
     for (size_t i = 0; i < p->const_count; ++i) expression(&c, p->consts[i].value);
+    c.in_const_value = false;
     functions(&c, p->functions, p->fn_count);
-    if (p->library.present) functions(&c, p->library.functions, p->library.fn_count);
+    if (p->library.present) {
+        c.library_body = true;
+        functions(&c, p->library.functions, p->library.fn_count);
+        c.library_body = false;
+    }
     for (size_t i = 0; i < p->module_count; ++i) {
         c.module = p->modules[i].name;
         functions(&c, p->modules[i].functions, p->modules[i].fn_count);
@@ -566,13 +793,22 @@ void forge_check_program(Program *p) {
     for (size_t i = 0; i < p->process_count; ++i) {
         c.process = &p->processes[i];
         body(&c, NULL, &c.process->body, forge_type_void());
-        if (c.process->has_receive) body(&c, &c.process->receive_param, c.process->on_receive, forge_type_void());
+        if (c.process->has_receive) {
+            Param *param = &c.process->receive_param;
+            if (param->type.kind != TY_INT && param->type.kind != TY_BOOL && param->type.kind != TY_STRING)
+                error_at(param->span, param->name, "receive handler requires int, bool or string for");
+            body(&c, param, c.process->on_receive, forge_type_void());
+        }
         c.coroutine = true;
         for (size_t j = 0; j < c.process->coro_count; ++j)
             body(&c, c.process->coros[j].params, &c.process->coros[j].body, unknown());
         c.coroutine = false;
     }
     free(c.locals);
+    free(c.loans);
+    free(c.record_states);
+    free(c.checked_constants);
+    forge_local_free(&c.record_index);
     forge_local_free(&c.local_index);
     forge_const_index_free(&c.constants);
     forge_function_index_free(&c.functions);

@@ -2,16 +2,13 @@
 #include "module_loader.h"
 #include "lexer.h"
 #include "mod_registry.h"
+#include "local_index.h"
 #include "parser.h"
 #include "forge/platform.h"
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#if defined(FORGE_OS_WINDOWS)
-#include <io.h>
-#endif
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -19,58 +16,33 @@
 #define FORGE_MAX_IMPORT_DEPTH 64
 
 typedef struct {
-    char **paths;
-    size_t count;
-    size_t cap;
-} LoadedPaths;
+    ForgeStr name; /* Borrows the basename in path, owned by the resulting FileModule. */
+    char *path;
+    bool found_by_name;
+} LoadedModule;
+_Static_assert(offsetof(LoadedModule, name) == 0, "module index key must be first");
 
 typedef struct {
     const ForgeModuleConfig *cfg;
     char entry_dir[PATH_MAX];
-    LoadedPaths loaded;
-    size_t import_depth;
+    LoadedModule *loaded;
+    ForgeLocalIndex names;
+    size_t loaded_capacity, import_depth;
+    size_t modules, functions, sources, imports, constants, structs, enums;
 } ModuleResolver;
 
-static void *extend_decls(void *data, size_t count, size_t extra, size_t size);
-
-static char *read_file(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-#if defined(FORGE_OS_WINDOWS)
-    struct _stat info;
-    bool regular = _fstat(_fileno(f), &info) == 0 &&
-        (info.st_mode & _S_IFMT) == _S_IFREG;
-#else
-    struct stat info;
-    bool regular = fstat(fileno(f), &info) == 0 && S_ISREG(info.st_mode);
-#endif
-    if (!regular) { fclose(f); return NULL; }
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long sz = ftell(f);
-    if (sz < 0 || (uintmax_t)sz >= SIZE_MAX || fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) forge_die("out of memory");
-    size_t n = fread(buf, 1, (size_t)sz, f);
-    if (ferror(f)) { free(buf); fclose(f); return NULL; }
-    buf[n] = '\0';
-    fclose(f);
-    *out_len = n;
-    return buf;
-}
-
 static void dirname_of(const char *path, char *out, size_t cap) {
-    strncpy(out, path, cap - 1);
-    out[cap - 1] = '\0';
-    char *slash = strrchr(out, '/');
+    const char *slash = strrchr(path, '/');
 #if defined(FORGE_OS_WINDOWS)
-    char *bslash = strrchr(out, '\\');
+    const char *bslash = strrchr(path, '\\');
     if (!slash || (bslash && bslash > slash)) slash = bslash;
 #endif
-    if (slash) *slash = '\0';
-    else strcpy(out, ".");
+    if (!slash) { strcpy(out, "."); return; }
+    size_t len = (size_t)(slash - path);
+    if (!len) len = 1;
+    if (len >= cap) forge_die("entry directory path is too long");
+    memcpy(out, path, len);
+    out[len] = '\0';
 }
 
 static ForgeStr basename_module(ForgeStr path) {
@@ -85,66 +57,46 @@ static ForgeStr basename_module(ForgeStr path) {
     return r;
 }
 
-static bool path_already_loaded(ModuleResolver *r, const char *path) {
-    for (size_t i = 0; i < r->loaded.count; i++) {
-        if (strcmp(r->loaded.paths[i], path) == 0) return true;
-    }
-    return false;
-}
-
-static void mark_loaded(ModuleResolver *r, const char *path) {
-    r->loaded.paths = forge_array_reserve(r->loaded.paths, r->loaded.count,
-        &r->loaded.cap, sizeof(*r->loaded.paths), 8);
-    char *copy = strdup(path);
-    if (!copy) forge_die("out of memory");
-    r->loaded.paths[r->loaded.count++] = copy;
-}
-
-static bool try_candidate(const char *path, char *out, size_t cap) {
-    if (fr_path_exists(path)) {
-        strncpy(out, path, cap - 1);
-        out[cap - 1] = '\0';
-        return true;
-    }
-    return false;
+static bool existing_path(const char *path, int written, size_t cap) {
+    return written >= 0 && (size_t)written < cap && fr_path_exists(path);
 }
 
 static bool is_prebuilt_lib(const char *lib_dir, ForgeStr name) {
-    if (!lib_dir) return false;
+    if (!lib_dir || name.len > INT_MAX) return false;
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/libforge_%.*s.a", lib_dir, (int)name.len, name.data);
-    return fr_path_exists(path) != 0;
+    int n = snprintf(path, sizeof(path), "%s/libforge_%.*s.a", lib_dir, (int)name.len, name.data);
+    return existing_path(path, n, sizeof(path));
 }
 
-static bool resolve_module_path(ModuleResolver *r, ForgeStr name, ForgeStr rel_path,
-                              char *out, size_t cap) {
-    char candidate[PATH_MAX];
-    const char *bases[257];
-    size_t base_count = 0;
-    bases[base_count++] = r->entry_dir;
-    for (size_t i = 0; i < r->cfg->include_dir_count && base_count < 257; i++)
-        bases[base_count++] = r->cfg->include_dirs[i];
+static bool absolute_path(ForgeStr path) {
+    if (path.data[0] == '/') return true;
+#if defined(FORGE_OS_WINDOWS)
+    return path.data[0] == '\\' || (path.len >= 2 && path.data[1] == ':');
+#else
+    return false;
+#endif
+}
 
-    if (rel_path.len > 0) {
-        for (size_t i = 0; i < base_count; i++) {
-            snprintf(candidate, sizeof(candidate), "%s/%.*s", bases[i], (int)rel_path.len, rel_path.data);
-            if (try_candidate(candidate, out, cap)) return true;
-        }
-        if (rel_path.len > 0 &&
-            (rel_path.data[0] == '/' || memchr(rel_path.data, ':', rel_path.len))) {
-            char abs_path[PATH_MAX];
-            snprintf(abs_path, sizeof(abs_path), "%.*s", (int)rel_path.len, rel_path.data);
-            return try_candidate(abs_path, out, cap);
-        }
-        return false;
+static bool resolve_module_path(ModuleResolver *r, ForgeStr name, ForgeStr path, char *out, size_t cap) {
+    if (name.len > INT_MAX || path.len > INT_MAX) forge_die("module path is too long");
+    if (path.data && absolute_path(path)) {
+        int n = snprintf(out, cap, "%.*s", (int)path.len, path.data);
+        return existing_path(out, n, cap);
     }
-
-    for (size_t i = 0; i < base_count; i++) {
-        snprintf(candidate, sizeof(candidate), "%s/%.*s.fg", bases[i], (int)name.len, name.data);
-        if (try_candidate(candidate, out, cap)) return true;
-        snprintf(candidate, sizeof(candidate), "%s/%.*s/%.*s.fg",
-                 bases[i], (int)name.len, name.data, (int)name.len, name.data);
-        if (try_candidate(candidate, out, cap)) return true;
+    for (size_t i = 0; i <= r->cfg->include_dir_count; i++) {
+        const char *base = i ? r->cfg->include_dirs[i - 1] : r->entry_dir;
+        size_t base_len = strlen(base);
+        const char *sep = base_len && base[base_len - 1] == '/' ? "" : "/";
+        if (path.data) {
+            int n = snprintf(out, cap, "%s%s%.*s", base, sep, (int)path.len, path.data);
+            if (existing_path(out, n, cap)) return true;
+        } else {
+            int n = snprintf(out, cap, "%s%s%.*s.fg", base, sep, (int)name.len, name.data);
+            if (existing_path(out, n, cap)) return true;
+            n = snprintf(out, cap, "%s%s%.*s/%.*s.fg", base, sep, (int)name.len, name.data,
+                         (int)name.len, name.data);
+            if (existing_path(out, n, cap)) return true;
+        }
     }
     return false;
 }
@@ -156,210 +108,156 @@ static bool import_present(ForgeStr *imports, size_t count, ForgeStr name) {
     return false;
 }
 
-static void merge_import(Program *prog, ForgeStr name) {
+static void merge_import(ModuleResolver *r, Program *prog, ForgeStr name) {
     if (import_present(prog->imports, prog->import_count, name)) return;
-    prog->imports = extend_decls(prog->imports, prog->import_count, 1, sizeof(*prog->imports));
+    prog->imports = forge_array_reserve(prog->imports, prog->import_count, &r->imports,
+                                        sizeof(*prog->imports), 8);
     prog->imports[prog->import_count++] = name;
 }
 
-static FileModule *find_module(Program *prog, ForgeStr name) {
-    for (size_t i = 0; i < prog->module_count; i++) {
-        if (forge_str_eq(prog->modules[i].name, name)) return &prog->modules[i];
-    }
-    return NULL;
+static void *append_decls(void *items, size_t *count, size_t *capacity,
+                          const void *added, size_t extra, size_t size) {
+    if (!extra) return items;
+    if (extra > SIZE_MAX - *count) forge_die("too many module declarations");
+    items = forge_array_reserve(items, *count + extra - 1, capacity, size, 8);
+    memcpy((char *)items + *count * size, added, extra * size);
+    *count += extra;
+    return items;
 }
 
-static void *extend_decls(void *data, size_t count, size_t extra, size_t size) {
-    if (!extra) return data;
-    if (extra > SIZE_MAX - count || count + extra > SIZE_MAX / size)
-        forge_die("too many module declarations");
-    void *result = realloc(data, (count + extra) * size);
-    if (!result) forge_die("out of memory");
-    return result;
+static void merge_program_decls(ModuleResolver *r, Program *p, Program *mod) {
+    p->source_files = append_decls(p->source_files, &p->source_count, &r->sources,
+                                   mod->source_files, mod->source_count, sizeof(*p->source_files));
+    p->consts = append_decls(p->consts, &p->const_count, &r->constants,
+                             mod->consts, mod->const_count, sizeof(*p->consts));
+    p->structs = append_decls(p->structs, &p->struct_count, &r->structs,
+                              mod->structs, mod->struct_count, sizeof(*p->structs));
+    p->enums = append_decls(p->enums, &p->enum_count, &r->enums,
+                            mod->enums, mod->enum_count, sizeof(*p->enums));
+    /* program_free still owns the source arrays, but the destination now owns their elements. */
+    mod->source_count = mod->const_count = mod->struct_count = mod->enum_count = 0;
 }
 
-static void merge_program_decls(Program *dst, Program *src) {
-    dst->source_files = extend_decls(dst->source_files,dst->source_count,
-                                     src->source_count,sizeof(*dst->source_files));
-    if (src->source_count) memcpy(dst->source_files + dst->source_count, src->source_files,
-                                  src->source_count * sizeof(*dst->source_files));
-    dst->source_count += src->source_count;
-    free(src->source_files); src->source_files = NULL; src->source_count = 0;
+static void load_module(ModuleResolver *r, Program *p, ForgeStr name, ForgeStr path, bool required);
 
-    if (src->const_count) {
-        dst->consts = extend_decls(dst->consts, dst->const_count,
-                                  src->const_count, sizeof(ConstDecl));
-        memcpy(dst->consts + dst->const_count, src->consts,
-               src->const_count * sizeof(ConstDecl));
-        dst->const_count += src->const_count;
-    }
-    src->const_count = 0;
-    free(src->consts);
-    src->consts = NULL;
-
-    if (src->struct_count) {
-        dst->structs = extend_decls(dst->structs, dst->struct_count,
-                                   src->struct_count, sizeof(StructDecl));
-        memcpy(dst->structs + dst->struct_count, src->structs,
-               src->struct_count * sizeof(StructDecl));
-        dst->struct_count += src->struct_count;
-    }
-    src->struct_count = 0;
-    free(src->structs);
-    src->structs = NULL;
-
-    if (src->enum_count) {
-        dst->enums = extend_decls(dst->enums, dst->enum_count,
-                                src->enum_count, sizeof(EnumDecl));
-        memcpy(dst->enums + dst->enum_count, src->enums,
-               src->enum_count * sizeof(EnumDecl));
-        dst->enum_count += src->enum_count;
-    }
-    src->enum_count = 0;
-    free(src->enums);
-    src->enums = NULL;
+static void load_import_path(ModuleResolver *r, Program *p, ForgeStr path) {
+    if (!path.len || memchr(path.data, '\0', path.len))
+        forge_die("import path must be nonempty and contain no NUL byte");
+    load_module(r, p, basename_module(path), path, true);
 }
 
-static void load_module_file(ModuleResolver *r, Program *prog, ForgeStr name, ForgeStr rel_path);
-
-static void load_parsed_module(ModuleResolver *r, Program *prog, ForgeStr name,
-                               const char *resolved_path, Program *mod, char *src) {
-    if (mod->library.present)
-        fprintf(stderr, "forge: module '%.*s' cannot contain a library block\n",
-                (int)name.len, name.data), exit(1);
-    if (mod->process_count > 0)
-        fprintf(stderr, "forge: module '%.*s' cannot contain a process\n",
-                (int)name.len, name.data), exit(1);
-    if (mod->native_count > 0)
-        fprintf(stderr, "forge: module '%.*s' cannot contain native blocks\n",
-                (int)name.len, name.data), exit(1);
-
-    for (size_t i = 0; i < mod->import_count; i++) {
-        ForgeStr imp = mod->imports[i];
-        if (forge_import_is_stdlib(imp) || is_prebuilt_lib(r->cfg->lib_dir, imp)) {
-            merge_import(prog, imp);
-            continue;
-        }
-        load_module_file(r, prog, imp, forge_str(""));
-    }
-
-    for (size_t i = 0; i < mod->path_import_count; i++)
-        load_module_file(r, prog, basename_module(mod->path_imports[i]), mod->path_imports[i]);
-
-    FileModule *fm = find_module(prog, name);
-    if (!fm) {
-        prog->modules = extend_decls(prog->modules, prog->module_count, 1, sizeof(*prog->modules));
-        fm = &prog->modules[prog->module_count++];
-        fm->name = name;
-        fm->path = strdup(resolved_path);
-        if (!fm->path) forge_die("out of memory");
-        fm->source = src;
-        fm->functions = NULL;
-        fm->fn_count = 0;
-    } else {
-        /* fm already exists for this module name. Do NOT free src here:
-         * the imports/decls merged above (merge_import) and the decls
-         * about to be merged below (merge_program_decls) may hold ForgeStr
-         * slices pointing directly into this buffer. Freeing it now would
-         * be a use-after-free once those slices are read later (codegen,
-         * symbol printing, etc). Intentionally leak it for the remaining
-         * lifetime of the process instead, matching the lifetime of the
-         * AST it feeds. */
-    }
-
-    size_t extern_count = 0;
-    for (size_t i = 0; i < mod->fn_count; i++)
-        extern_count += mod->functions[i].is_extern != 0;
-    prog->functions = extend_decls(prog->functions, prog->fn_count,
-                                   extern_count, sizeof(FnDecl));
-    fm->functions = extend_decls(fm->functions, fm->fn_count,
-                                mod->fn_count - extern_count, sizeof(FnDecl));
-    for (size_t i = 0; i < mod->fn_count; i++) {
-        if (mod->functions[i].is_extern) {
-            prog->functions[prog->fn_count++] = mod->functions[i];
-            continue;
-        }
-        fm->functions[fm->fn_count++] = mod->functions[i];
-    }
-    mod->fn_count = 0;
-    free(mod->functions);
-    mod->functions = NULL;
-
-    merge_program_decls(prog, mod);
-}
-
-static void load_module_file(ModuleResolver *r, Program *prog, ForgeStr name, ForgeStr rel_path) {
-    if (find_module(prog, name)) return;
-
-    char resolved[PATH_MAX];
-    if (!resolve_module_path(r, name, rel_path, resolved, sizeof(resolved))) {
-        fprintf(stderr, "forge: cannot find module '%.*s'", (int)name.len, name.data);
-        if (rel_path.len > 0)
-            fprintf(stderr, " (%.*s)", (int)rel_path.len, rel_path.data);
-        fprintf(stderr, "\n");
+static void load_parsed_module(ModuleResolver *r, Program *p, LoadedModule module,
+                               Program *mod, char *text) {
+    const char *invalid = mod->library.present ? "a library block" :
+                          mod->process_count ? "a process" : mod->native_count ? "native blocks" : NULL;
+    if (invalid) {
+        fprintf(stderr, "forge: module '%.*s' cannot contain %s\n",
+                (int)module.name.len, module.name.data, invalid);
         exit(1);
     }
-    if (path_already_loaded(r, resolved)) return;
-    if (r->import_depth >= FORGE_MAX_IMPORT_DEPTH)
-        forge_die("module import nesting too deep (maximum 64)");
-    mark_loaded(r, resolved);
+    for (size_t i = 0; i < mod->import_count; i++) {
+        ForgeStr imp = mod->imports[i];
+        if (forge_import_is_stdlib(imp) || is_prebuilt_lib(r->cfg->lib_dir, imp))
+            merge_import(r, p, imp);
+        else
+            load_module(r, p, imp, (ForgeStr){0}, true);
+    }
+    for (size_t i = 0; i < mod->path_import_count; i++)
+        load_import_path(r, p, mod->path_imports[i]);
 
-    size_t len = 0;
-    char *src = read_file(resolved, &len);
-    if (!src) {
+    FileModule fm = {.name = module.name, .path = module.path, .source = text,
+                     .functions = mod->functions};
+    for (size_t i = 0; i < mod->fn_count; i++) {
+        FnDecl fn = mod->functions[i];
+        if (fn.is_extern) {
+            p->functions = forge_array_reserve(p->functions, p->fn_count, &r->functions,
+                                               sizeof(*p->functions), 8);
+            p->functions[p->fn_count++] = fn;
+        } else {
+            fm.functions[fm.fn_count++] = fn;
+        }
+    }
+    mod->functions = NULL;
+    mod->fn_count = 0;
+    if (!fm.fn_count) { free(fm.functions); fm.functions = NULL; }
+    p->modules = forge_array_reserve(p->modules, p->module_count, &r->modules,
+                                     sizeof(*p->modules), 8);
+    p->modules[p->module_count++] = fm;
+    merge_program_decls(r, p, mod);
+}
+
+static void load_module(ModuleResolver *r, Program *p, ForgeStr name, ForgeStr path, bool required) {
+    size_t index = forge_local_find(&r->names, r->loaded, r->names.count, sizeof(*r->loaded), name);
+    if (index != SIZE_MAX && !path.data && r->loaded[index].found_by_name) return;
+    char resolved[PATH_MAX];
+    if (!resolve_module_path(r, name, path, resolved, sizeof(resolved))) {
+        if (!path.data && index != SIZE_MAX) {
+            r->loaded[index].found_by_name = true;
+            return;
+        }
+        if (!required) return;
+        fprintf(stderr, "forge: cannot find module '%.*s'", (int)name.len, name.data);
+        if (path.data) fprintf(stderr, " (%.*s)", (int)path.len, path.data);
+        fputc('\n', stderr);
+        exit(1);
+    }
+    if (index != SIZE_MAX) {
+        LoadedModule *existing = &r->loaded[index];
+        if (!forge_same_file(existing->path, resolved)) {
+            fprintf(stderr, "forge: conflicting paths for module '%.*s': '%s' and '%s'\n",
+                    (int)name.len, name.data, existing->path, resolved);
+            exit(1);
+        }
+        if (!path.data) existing->found_by_name = true;
+        return;
+    }
+    if (r->import_depth >= FORGE_MAX_IMPORT_DEPTH) forge_die("module import nesting too deep (maximum 64)");
+    size_t length;
+    char *text = forge_read_source(resolved, &length);
+    if (!text) {
         fprintf(stderr, "forge: cannot read module '%s'\n", resolved);
         exit(1);
     }
+    LoadedModule module = {.path = strdup(resolved), .found_by_name = !path.data};
+    if (!module.path) forge_die("out of memory");
+    module.name = basename_module(forge_str(module.path));
+    r->loaded = forge_array_reserve(r->loaded, r->names.count, &r->loaded_capacity, sizeof(*r->loaded), 8);
+    r->loaded[r->names.count] = module;
+    forge_local_push(&r->names, module.name);
 
     Lexer lx;
-    lexer_init(&lx, src, len);
-    Program mod = parse_program_named(&lx,resolved);
-
+    lexer_init(&lx, text, length);
+    Program mod = parse_program_named(&lx, resolved);
     r->import_depth++;
-    load_parsed_module(r, prog, name, resolved, &mod, src);
+    load_parsed_module(r, p, module, &mod, text);
     r->import_depth--;
     program_free(&mod);
 }
 
-static ForgeStr *filter_imports(Program *prog, const ForgeModuleConfig *cfg, size_t *out_count) {
-    ForgeStr *kept = extend_decls(NULL, 0, prog->import_count, sizeof(*kept));
-    size_t kept_count = 0;
-    for (size_t i = 0; i < prog->import_count; i++) {
-        ForgeStr imp = prog->imports[i];
-        if (forge_import_is_stdlib(imp) || is_prebuilt_lib(cfg->lib_dir, imp)) {
-            kept[kept_count++] = imp;
-            continue;
-        }
-        if (find_module(prog, imp)) continue;
-        kept[kept_count++] = imp;
-    }
-    *out_count = kept_count;
-    return kept;
-}
-
-void forge_load_modules(Program *prog, const ForgeModuleConfig *cfg) {
-    ModuleResolver r = { .cfg = cfg };
+void forge_load_modules(Program *p, const ForgeModuleConfig *cfg) {
+    if (!p->import_count && !p->path_import_count) return;
+    ModuleResolver r = {.cfg = cfg, .imports = p->import_count, .sources = p->source_count,
+                        .functions = p->fn_count, .constants = p->const_count,
+                        .structs = p->struct_count, .enums = p->enum_count};
     dirname_of(cfg->entry_path, r.entry_dir, sizeof(r.entry_dir));
-
-    for (size_t i = 0; i < prog->import_count; i++) {
-        ForgeStr imp = prog->imports[i];
-        if (forge_import_is_stdlib(imp) || is_prebuilt_lib(cfg->lib_dir, imp)) continue;
-        char resolved[PATH_MAX];
-        if (resolve_module_path(&r, imp, forge_str(""), resolved, sizeof(resolved)))
-            load_module_file(&r, prog, imp, forge_str(""));
+    size_t entry_imports = p->import_count;
+    for (size_t i = 0; i < entry_imports; i++) {
+        ForgeStr imp = p->imports[i];
+        if (!forge_import_is_stdlib(imp) && !is_prebuilt_lib(cfg->lib_dir, imp))
+            load_module(&r, p, imp, (ForgeStr){0}, false);
     }
+    for (size_t i = 0; i < p->path_import_count; i++)
+        load_import_path(&r, p, p->path_imports[i]);
 
-    for (size_t i = 0; i < prog->path_import_count; i++) {
-        ForgeStr path = prog->path_imports[i];
-        load_module_file(&r, prog, basename_module(path), path);
+    size_t kept = 0;
+    for (size_t i = 0; i < p->import_count; i++) {
+        ForgeStr name = p->imports[i];
+        size_t index = forge_local_find(&r.names, r.loaded, r.names.count, sizeof(*r.loaded), name);
+        if (index != SIZE_MAX && (r.loaded[index].found_by_name ||
+            (!forge_import_is_stdlib(name) && !is_prebuilt_lib(cfg->lib_dir, name)))) continue;
+        p->imports[kept++] = name;
     }
-
-    size_t kept_count = 0;
-    ForgeStr *kept = filter_imports(prog, cfg, &kept_count);
-    free(prog->imports);
-    prog->imports = kept;
-    prog->import_count = kept_count;
-
-    for (size_t i = 0; i < r.loaded.count; i++) free(r.loaded.paths[i]);
-    free(r.loaded.paths);
+    p->import_count = kept;
+    forge_local_free(&r.names);
+    free(r.loaded);
 }

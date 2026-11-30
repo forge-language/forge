@@ -42,12 +42,19 @@ foreach(component IN ITEMS runtime stdlib)
         configure_file("${header}" "${FORGE_ROOT_DIR}/include/${relative_header}" COPYONLY)
     endforeach()
 endforeach()
+configure_file(compiler/compiler_output.h "${FORGE_ROOT_DIR}/include/forge/compiler_output.h" COPYONLY)
+add_library(forge_compiler_output STATIC compiler/staged_file.c compiler/source.c compiler/sdk_paths.c)
+target_include_directories(forge_compiler_output PRIVATE compiler "${FORGE_ROOT_DIR}/include")
+target_compile_definitions(forge_compiler_output PRIVATE FORGE_INSTALL_LIBDIR="${CMAKE_INSTALL_LIBDIR}")
+target_link_libraries(forge_compiler_output PRIVATE forge_runtime)
+install(TARGETS forge_compiler_output ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES compiler/compiler_output.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/forge)
 set(FORGE_CC_ARGS --cc "${CMAKE_C_COMPILER}")
-add_executable(forge compiler/main.c compiler/source.c compiler/lexer.c compiler/parser.c
-    compiler/ast.c compiler/semantic.c compiler/codegen.c compiler/codegen_js.c compiler/mod_registry.c
-    compiler/module_loader.c compiler/symbols.c compiler/optimize.c compiler/driver.c)
+add_executable(forge compiler/main.c compiler/lexer.c compiler/parser.c
+    compiler/ast.c compiler/semantic.c compiler/codegen.c compiler/coro_recv.c compiler/codegen_js.c compiler/mod_registry.c
+    compiler/module_loader.c compiler/symbols.c compiler/optimize.c compiler/driver.c compiler/output.c)
 target_include_directories(forge PRIVATE compiler "${FORGE_ROOT_DIR}/include")
-target_link_libraries(forge PRIVATE forge_runtime)
+target_link_libraries(forge PRIVATE forge_compiler_output forge_runtime)
 install(TARGETS forge RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 include(cmake/ForgeLibrary.cmake)
@@ -68,10 +75,10 @@ endforeach()
 add_custom_target(examples DEPENDS ${FORGE_EXAMPLE_TARGETS})
 
 set(FORGE_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/compiler.fg")
-set(FORGE_STAGE1_BIN "${CMAKE_BINARY_DIR}/bin/forge-stage1")
+set(FORGE_STAGE1_BIN "${CMAKE_BINARY_DIR}/bin/forge-stage1${CMAKE_EXECUTABLE_SUFFIX}")
 set(FORGE_STAGE2_C "${CMAKE_BINARY_DIR}/generated/forge-stage2.c")
-set(FORGE_STAGE2_BIN "${CMAKE_BINARY_DIR}/bin/forge-stage2")
-set(FORGE_BOOTSTRAP_LINK -lforge_std -lforge_runtime -lm)
+set(FORGE_STAGE2_BIN "${CMAKE_BINARY_DIR}/bin/forge-stage2${CMAKE_EXECUTABLE_SUFFIX}")
+set(FORGE_BOOTSTRAP_LINK -lforge_compiler_output -lforge_std -lforge_runtime -lm)
 if(WIN32)
     list(APPEND FORGE_BOOTSTRAP_LINK -lws2_32)
 else()
@@ -103,7 +110,7 @@ foreach(name IN ITEMS match control_flow)
     endif()
 endforeach()
 set(FORGE_STAGE3_C "${CMAKE_BINARY_DIR}/generated/forge-stage3.c")
-set(FORGE_STAGE3_BIN "${CMAKE_BINARY_DIR}/bin/forge-stage3")
+set(FORGE_STAGE3_BIN "${CMAKE_BINARY_DIR}/bin/forge-stage3${CMAKE_EXECUTABLE_SUFFIX}")
 set(FORGE_STAGE4_C "${CMAKE_BINARY_DIR}/generated/forge-stage4.c")
 add_custom_command(OUTPUT "${FORGE_STAGE4_C}"
     BYPRODUCTS "${FORGE_STAGE3_C}" "${FORGE_STAGE3_BIN}"
@@ -126,7 +133,7 @@ configure_package_config_file(cmake/ForgeConfig.cmake.in
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ForgeConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/ForgeConfigVersion.cmake"
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Forge)
-install(PROGRAMS "${FORGE_STAGE2_BIN}" DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME forge-fg OPTIONAL)
+install(PROGRAMS "${FORGE_STAGE2_BIN}" DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME "forge-fg${CMAKE_EXECUTABLE_SUFFIX}" OPTIONAL)
 install(FILES bootstrap/compiler.fg DESTINATION ${CMAKE_INSTALL_DATADIR}/forge/bootstrap)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/forge)
 

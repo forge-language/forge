@@ -73,6 +73,7 @@ struct Expr {
         struct {
             Expr *base;
             Expr *index;
+            ForgeTypeKind base_kind;
         } index;
         struct {
             Expr *base;
@@ -105,6 +106,7 @@ struct Stmt {
         struct {
             bool mutable_;
             bool owned_;
+            bool borrowed_;
             ForgeStr name;
             ForgeType type;
             Expr *init;
@@ -185,6 +187,7 @@ typedef struct Field {
 typedef struct {
     ForgeStr name;
     Field *fields;
+    bool owned_value;
 } StructDecl;
 
 typedef struct EnumVariant {
@@ -264,6 +267,7 @@ typedef struct {
     LibraryDecl library;
     StructDecl *structs;
     size_t struct_count;
+    bool needs_string_index, needs_opaque_index;
     EnumDecl *enums;
     size_t enum_count;
     ProcessDecl *processes;

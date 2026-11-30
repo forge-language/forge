@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "driver.h"
+#include "compiler_output.h"
 #include "codegen.h"
 #include "forge/platform.h"
 #include <errno.h>
@@ -57,6 +58,16 @@ static void argv_push_owned(Argv *a, char *s) {
     argv_push_internal(a, s, 1);
 }
 
+static char *concat(const char *prefix, const char *value) {
+    size_t n = strlen(prefix), m = strlen(value);
+    if (m > SIZE_MAX - n - 1) forge_die("driver argument too long");
+    char *s = malloc(n + m + 1);
+    if (!s) forge_die("out of memory");
+    memcpy(s, prefix, n);
+    memcpy(s + n, value, m + 1);
+    return s;
+}
+
 static void argv_free(Argv *a) {
     for (size_t i = 0; i < a->count; i++) {
         if (a->owned[i]) free(a->items[i]);
@@ -83,31 +94,52 @@ static void argv_add_lto(Argv *a) {
 }
 
 static void argv_add_includes(Argv *a, const ForgeDriverConfig *cfg) {
-    if (cfg->include_dir) {
-        size_t n = strlen(cfg->include_dir) + 3;
-        char *inc = (char *)malloc(n);
-        if (!inc) forge_die("out of memory");
-        snprintf(inc, n, "-I%s", cfg->include_dir);
-        argv_push_owned(a, inc);
-    }
-    for (size_t i = 0; i < cfg->extra_include_count; i++) {
-        size_t n = strlen(cfg->extra_includes[i]) + 3;
-        char *inc = (char *)malloc(n);
-        if (!inc) forge_die("out of memory");
-        snprintf(inc, n, "-I%s", cfg->extra_includes[i]);
-        argv_push_owned(a, inc);
-    }
+    if (cfg->include_dir) argv_push_owned(a, concat("-I", cfg->include_dir));
+    for (size_t i = 0; i < cfg->extra_include_count; i++)
+        argv_push_owned(a, concat("-I", cfg->extra_includes[i]));
 }
+
+#if defined(FORGE_OS_WINDOWS)
+/* _spawnvp joins its arguments with spaces. Protect argv boundaries for the
+ * child's CRT, including trailing backslashes before a closing quote. */
+static char *quote_windows_arg(const char *arg) {
+    size_t length = strlen(arg);
+    if (length > (SIZE_MAX - 3) / 2) forge_die("native compiler argument too long");
+    char *quoted = malloc(2 * length + 3);
+    if (!quoted) forge_die("out of memory");
+    char *out = quoted;
+    *out++ = '"';
+    for (;;) {
+        size_t slashes = strspn(arg, "\\");
+        arg += slashes;
+        size_t copies = (*arg == '"' || !*arg) ? 2 * slashes : slashes;
+        memset(out, '\\', copies);
+        out += copies;
+        if (!*arg) break;
+        if (*arg == '"') *out++ = '\\';
+        *out++ = *arg++;
+    }
+    *out++ = '"';
+    *out = '\0';
+    return quoted;
+}
+#endif
 
 static int exec_argv(Argv *a) {
     argv_push(a, NULL);
 #if defined(FORGE_OS_WINDOWS)
-    /* Adding const through char ** is not a valid C pointer conversion.
-     * Build a read-only argument vector; the Argv still owns the strings. */
     const char **args = malloc(a->count * sizeof(*args));
     if (!args) forge_die("out of memory");
-    for (size_t i = 0; i < a->count; ++i) args[i] = a->items[i];
+    for (size_t i = 0; i + 1 < a->count; ++i) {
+        const char *arg = a->items[i];
+        args[i] = !*arg || strpbrk(arg, " \t\"") ? quote_windows_arg(arg) : arg;
+    }
+    args[a->count - 1] = NULL;
     int rc = (int)_spawnvp(_P_WAIT, a->items[0], args);
+    if (rc < 0) fprintf(stderr, "forge: failed to run '%s': %s\n", a->items[0], strerror(errno));
+    for (size_t i = 0; i + 1 < a->count; ++i) {
+        if (args[i] != a->items[i]) free((void *)args[i]);
+    }
     free(args);
     return rc < 0 ? 1 : rc;
 #else
@@ -148,7 +180,8 @@ static int compile_c_source(Program *prog, const char *obj_path, const ForgeDriv
         return 1;
     }
     emit(prog, out, "forge_runtime.h");
-    if (fclose(out) != 0) { remove(cpath); return 1; }
+    int write_failed = ferror(out);
+    if (fclose(out) != 0 || write_failed) { remove(cpath); return 1; }
 
     Argv args;
     argv_init(&args);
@@ -172,53 +205,100 @@ static void emit_program(Program *prog, FILE *out, const char *runtime_include) 
     codegen_emit(prog, out, runtime_include);
 }
 
-static void argv_add_link_extras(Argv *a, const ForgeDriverConfig *cfg) {
-    if (!cfg->lib_dir) return;
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/forge.link", cfg->lib_dir);
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        char *end = p + strlen(p);
-        while (end > p && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) *--end = '\0';
-        if (!p[0] || p[0] == '#') continue;
-        char *save = NULL;
-        for (char *tok = strtok_r(p, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save))
-            argv_push_owned(a, strdup(tok));
+static bool legacy_link_group(char *line) {
+    if (*line == '-') return true;
+    /* Also accept old lines listing multiple bare archive paths. If a
+     * filename is missing, keep the SDK entry whole for the linker diagnostic. */
+    while (*line) {
+        char *end = line + strcspn(line, " \t");
+        char saved = *end;
+        *end = '\0';
+        bool known = *line == '-' || fr_path_exists(line);
+        *end = saved;
+        if (!known) return false;
+        line = end + strspn(end, " \t");
     }
-    fclose(f);
+    return true;
 }
 
-static int link_object(const char *obj_path, const char *output_path, const ForgeDriverConfig *cfg) {
+static void argv_add_link_line(Argv *a, char *line) {
+    size_t len = strlen(line);
+    if (len && line[len - 1] == '\r') line[--len] = '\0';
+    char *p = line + strspn(line, " \t");
+    if (!*p || *p == '#') return;
+    /* The SDK writes one library path per line. Keep grouped flag lines
+     * accepted by older SDKs, without tokenizing spaces inside a path. */
+    if (fr_path_exists(line)) {
+        argv_push_owned(a, strdup(line));
+        return;
+    }
+    char *end = line + len;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+    if (!strpbrk(p, " \t") || fr_path_exists(p) || !legacy_link_group(p)) {
+        argv_push_owned(a, strdup(p));
+        return;
+    }
+    char *save = NULL;
+    for (char *tok = strtok_r(p, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save))
+        argv_push_owned(a, strdup(tok));
+}
+
+static int argv_add_link_extras(Argv *a, const char *lib_dir) {
+    if (!lib_dir) return 0;
+    char *path = concat(lib_dir, "/forge.link");
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        int error = errno;
+        if (error != ENOENT)
+            fprintf(stderr, "forge: cannot open SDK link metadata '%s': %s\n", path, strerror(error));
+        free(path);
+        return error != ENOENT;
+    }
+    char *line = NULL;
+    size_t length = 0, capacity = 0;
+    int ch;
+    while ((ch = fgetc(f)) != EOF) {
+        if (ch == '\0') break;
+        line = forge_array_reserve(line, length, &capacity, sizeof(*line), 256);
+        if (ch == '\n') {
+            line[length] = '\0';
+            argv_add_link_line(a, line);
+            length = 0;
+        } else {
+            line[length++] = (char)ch;
+        }
+    }
+    int error = ferror(f) || ch == '\0';
+    if (!error && length) {
+        line = forge_array_reserve(line, length, &capacity, sizeof(*line), 256);
+        line[length] = '\0';
+        argv_add_link_line(a, line);
+    }
+    if (fclose(f) != 0) error = 1;
+    if (error) fprintf(stderr, "forge: cannot read SDK link metadata '%s' as text\n", path);
+    free(line);
+    free(path);
+    return error;
+}
+
+static int link_object(const Program *prog, const char *obj_path, const char *output_path,
+                       const ForgeDriverConfig *cfg) {
     Argv args;
     argv_init(&args);
     argv_push(&args, (char *)cfg->cc);
     argv_push(&args, (char *)obj_path);
     argv_push(&args, "-o");
     argv_push(&args, (char *)output_path);
-    if (cfg->lib_dir) {
-        size_t n = strlen(cfg->lib_dir) + 3;
-        char *libdir = (char *)malloc(n);
-        if (!libdir) forge_die("out of memory");
-        snprintf(libdir, n, "-L%s", cfg->lib_dir);
-        argv_push_owned(&args, libdir);
-    }
-    for (size_t i = 0; i < cfg->extra_lib_dir_count; i++) {
-        size_t n = strlen(cfg->extra_lib_dirs[i]) + 3;
-        char *libdir = (char *)malloc(n);
-        if (!libdir) forge_die("out of memory");
-        snprintf(libdir, n, "-L%s", cfg->extra_lib_dirs[i]);
-        argv_push_owned(&args, libdir);
-    }
-    for (size_t i = 0; i < cfg->link_lib_count; i++) {
-        size_t n = strlen(cfg->link_libs[i]) + 3;
-        char *lib = (char *)malloc(n);
-        if (!lib) forge_die("out of memory");
-        snprintf(lib, n, "-l%s", cfg->link_libs[i]);
-        argv_push_owned(&args, lib);
+    if (cfg->lib_dir) argv_push_owned(&args, concat("-L", cfg->lib_dir));
+    for (size_t i = 0; i < cfg->extra_lib_dir_count; i++)
+        argv_push_owned(&args, concat("-L", cfg->extra_lib_dirs[i]));
+    for (size_t i = 0; i < cfg->link_lib_count; i++)
+        argv_push_owned(&args, concat("-l", cfg->link_libs[i]));
+    for (size_t i = 0; i < prog->import_count; i++) {
+        if (forge_str_eq(prog->imports[i], forge_str("compiler_output"))) {
+            argv_push(&args, "-lforge_compiler_output");
+            break;
+        }
     }
     argv_push(&args, "-lforge_runtime");
     argv_push(&args, "-lforge_std");
@@ -226,7 +306,10 @@ static int link_object(const char *obj_path, const char *output_path, const Forg
      * for linkers that resolve static archives in one left-to-right pass. */
     argv_push(&args, "-lforge_runtime");
     argv_push(&args, "-lforge_std");
-    argv_add_link_extras(&args, cfg);
+    if (argv_add_link_extras(&args, cfg->lib_dir) != 0) {
+        argv_free(&args);
+        return 1;
+    }
 #if defined(FORGE_OS_WINDOWS)
     argv_push(&args, "-lws2_32");
 #else
@@ -341,12 +424,8 @@ void forge_driver_detect_paths(ForgeDriverConfig *cfg, const char *argv0) {
     }
     if (!cfg->forge_root) cfg->forge_root = ".";
 
-    if (!cfg->lib_dir) {
-        if (join_path(libbuf, sizeof(libbuf), cfg->forge_root, "/build/lib") &&
-            fr_path_exists(libbuf)) cfg->lib_dir = libbuf;
-        else if (join_path(libbuf, sizeof(libbuf), cfg->forge_root, "/lib") &&
-                 fr_path_exists(libbuf)) cfg->lib_dir = libbuf;
-    }
+    if (!cfg->lib_dir && forge_find_sdk_libdir(cfg->forge_root, libbuf, sizeof(libbuf)))
+        cfg->lib_dir = libbuf;
     if (!cfg->include_dir) {
         if (join_path(incbuf, sizeof(incbuf), cfg->forge_root, "/include") &&
             fr_path_exists(incbuf)) cfg->include_dir = incbuf;
@@ -370,7 +449,8 @@ int forge_driver_compile_program(Program *prog, const char *output_path, const F
             }
         }
         codegen_emit(prog, out, "forge_runtime.h");
-        return output_path ? (fclose(out) != 0) : (fflush(out) != 0);
+        int write_failed = ferror(out);
+        return (output_path ? fclose(out) : fflush(out)) != 0 || write_failed;
     }
 
     if (!output_path) {
@@ -385,11 +465,12 @@ int forge_driver_compile_program(Program *prog, const char *output_path, const F
     char obj_path[PATH_MAX];
     if (fr_make_temp_path(obj_path, sizeof(obj_path), "forge", ".o") != 0) return 1;
 
-    if (compile_c_source(prog, obj_path, cfg, emit_program) != 0) {
+    int rc = compile_c_source(prog, obj_path, cfg, emit_program);
+    if (rc) {
         remove(obj_path);
-        return 1;
+        return rc;
     }
-    int rc = link_object(obj_path, output_path, cfg);
+    rc = link_object(prog, obj_path, output_path, cfg);
     if (!cfg->keep_intermediate) remove(obj_path);
     return rc;
 }
@@ -410,8 +491,9 @@ int forge_driver_compile_library(Program *prog, const char *output_a, const char
             return 1;
         }
         codegen_emit_library(prog, out_c, out_h, "forge_runtime.h");
-        int c_error = fclose(out_c) != 0;
-        int h_error = fclose(out_h) != 0;
+        int c_error = ferror(out_c), h_error = ferror(out_h);
+        c_error |= fclose(out_c) != 0;
+        h_error |= fclose(out_h) != 0;
         return c_error || h_error;
     }
 
@@ -423,14 +505,16 @@ int forge_driver_compile_library(Program *prog, const char *output_a, const char
     FILE *out_h = fopen(output_h, "w");
     if (!out_h) return 1;
     codegen_emit_library(prog, NULL, out_h, "forge_runtime.h");
-    if (fclose(out_h) != 0) return 1;
+    int write_failed = ferror(out_h);
+    if (fclose(out_h) != 0 || write_failed) return 1;
 
     char obj_path[PATH_MAX];
     if (fr_make_temp_path(obj_path, sizeof(obj_path), "forge-lib", ".o") != 0) return 1;
 
-    if (compile_c_source(prog, obj_path, cfg, emit_library_c) != 0) {
+    int rc = compile_c_source(prog, obj_path, cfg, emit_library_c);
+    if (rc) {
         remove(obj_path);
-        return 1;
+        return rc;
     }
 
     Argv args;
@@ -439,7 +523,7 @@ int forge_driver_compile_library(Program *prog, const char *output_a, const char
     argv_push(&args, "rcs");
     argv_push(&args, (char *)output_a);
     argv_push(&args, obj_path);
-    int rc = exec_argv(&args);
+    rc = exec_argv(&args);
     argv_free(&args);
     if (!cfg->keep_intermediate) remove(obj_path);
     return rc;

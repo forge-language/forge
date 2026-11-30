@@ -67,3 +67,8 @@ forge examples/use_module.fg -o app -I examples
 ```
 
 You can also write `import mathutil;` when `mathutil.fg` is on the search path.
+
+A quoted absolute path selects that file directly. Imports that use the same
+module name must resolve to the same file throughout the program. Repeated
+references to that file load it once. If two files have the same module name,
+the compiler reports both paths so you can rename one or correct the import.

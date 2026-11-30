@@ -219,7 +219,13 @@ static const ForgeStdFn GPU_FNS[] = {
     {"gpu_run_kernel", "fr_gpu_run_kernel", "issiiii"},
 };
 
+static const ForgeStdFn COMPILER_OUTPUT_FNS[] = {
+    {"compiler_output_publish", "forge_publish_compiler_file", "isssi"},
+    {"compiler_sdk_libdir", "forge_compiler_sdk_libdir", "ss"},
+};
+
 static const ForgeModule MODULES[] = {
+    { .name = { "compiler_output", 15 }, .header = "forge/compiler_output.h", .fns = COMPILER_OUTPUT_FNS, .fn_count = sizeof(COMPILER_OUTPUT_FNS) / sizeof(COMPILER_OUTPUT_FNS[0]) },
     { .name = { "io", 2 }, .header = "forge/io.h", .fns = IO_FNS, .fn_count = 17 },
     { .name = { "strings", 7 }, .header = "forge/string.h", .fns = STRING_FNS, .fn_count = sizeof(STRING_FNS) / sizeof(STRING_FNS[0]) },
     { .name = { "math", 4 }, .header = "forge/math.h", .fns = MATH_FNS, .fn_count = 6 },
@@ -311,8 +317,30 @@ void forge_lib_mangle(char *out, size_t cap, ForgeStr lib, ForgeStr fn) {
     forge_mangle_into(out, cap, "frlib_", lib, fn);
 }
 
-void forge_mod_mangle(char *out, size_t cap, ForgeStr mod, ForgeStr fn) {
-    forge_mangle_into(out, cap, "frmod_", mod, fn);
+void forge_emit_module_symbol(FILE *out, ForgeStr mod, ForgeStr fn) {
+    /* Only alphanumeric modules can share the legacy underscore separator
+     * unambiguously. Encode other path basenames in a disjoint namespace. */
+    size_t i = 0;
+    while (i < mod.len) {
+        unsigned char c = (unsigned char)mod.data[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+            break;
+        ++i;
+    }
+    if (i == mod.len) {
+        fputs("frmod_", out);
+        fwrite(mod.data, 1, mod.len, out);
+    } else {
+        static const char digits[] = "0123456789abcdef";
+        fputs("frmodx_", out);
+        for (i = 0; i < mod.len; ++i) {
+            unsigned char c = (unsigned char)mod.data[i];
+            fputc(digits[c >> 4], out);
+            fputc(digits[c & 15], out);
+        }
+    }
+    fputc('_', out);
+    fwrite(fn.data, 1, fn.len, out);
 }
 
 int forge_import_is_file_module(Program *prog, ForgeStr name) {

@@ -91,14 +91,21 @@ and either backend. Initialization joins account for early returns and exhaustiv
 from scalar values, with limited opaque callback ABI compatibility.
 `send target, Tag, move text` requires an initialized `own` string binding and
 consumes that binding. Native lowering copies the literal or arena string into a
-heap payload owned by the mailbox, including rejected sends. Borrowed aliases
-remain valid; this boundary copy is not zero-copy ownership or lifetime checking.
+heap payload consumed by the runtime, including rejected sends.
+`own let next = move text;` transfers the local binding without allocating.
+`borrow let view = next;` creates a lexical read-only alias and protects the
+lender from moves, overwrites and calls with unknown effects while it is borrowed.
+Native code also supports `own let next: Packet = move packet;` for declared
+value structs. Reading a field through the moved source is a compile error.
+The [actor echo example](examples/actor_echo.fg) sends an owned string between
+two process mailboxes and reads the reply through a shared borrow.
+For automatic `on receive` handlers, build with the local runtime override above.
 Stage0 checks the argument counts, scalar argument types and return types of all
 mapped standard-library functions against an explicit SDK signature catalog.
 Duplicate local declarations and parameters in the same scope are rejected;
 nested block shadowing remains supported. General `move` expressions,
-binary-library signatures, ownership aliases and lifetimes remain unsupported
-by this check. Integer process
+binary-library signatures and the lifetimes of legacy aliases remain outside
+these checks. Integer process
 handles still rely on the runtime/FFI contract. The separate `forge-fg` compiler
 checks names, scalar types, function signatures, loop control and reachable
 non-void function fallthrough within its documented subset before writing C or

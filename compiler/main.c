@@ -2,40 +2,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#endif
 #include "common.h"
 #include "lexer.h"
 #include "parser.h"
-#include "codegen.h"
 #include "optimize.h"
 #include "module_loader.h"
+#include "native_output.h"
 #include "driver.h"
 #include "symbols.h"
 #include "source.h"
-
-static char *read_file(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "forge: cannot open '%s'\n", path);
-        exit(1);
-    }
-    if (fseek(f, 0, SEEK_END) != 0) forge_die("cannot seek input file");
-    long sz = ftell(f);
-    if (sz < 0 || (uintmax_t)sz >= SIZE_MAX) forge_die("invalid input file size");
-    if (fseek(f, 0, SEEK_SET) != 0) forge_die("cannot seek input file");
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) forge_die("out of memory");
-    size_t n = fread(buf, 1, (size_t)sz, f);
-    if (ferror(f)) forge_die("cannot read input file");
-    buf[n] = '\0';
-    fclose(f);
-    *out_len = n;
-    return buf;
-}
 
 static void usage(const char *prog) {
     fprintf(stderr, "Forge %s - AOT native compiler\n", FORGE_VERSION);
@@ -66,12 +41,7 @@ static const char *option_value(int argc, char **argv, int *index) {
 }
 
 static char *default_output(const char *input) {
-    const char *name = strrchr(input, '/');
-    name = name ? name + 1 : input;
-#ifdef _WIN32
-    const char *backslash = strrchr(name, '\\');
-    if (backslash) name = backslash + 1;
-#endif
+    const char *name = forge_output_basename(input);
     size_t len = strlen(name);
     if (len > 3 && strcmp(name + len - 3, ".fg") == 0) len -= 3;
     if (!len) forge_die("cannot infer output filename; use -o");
@@ -83,30 +53,6 @@ static char *default_output(const char *input) {
     memcpy(path + len, ".exe", 5);
 #endif
     return path;
-}
-
-static bool same_file(const char *input, const char *output) {
-    if (!output) return false;
-    if (strcmp(input, output) == 0) return true;
-#ifdef _WIN32
-    DWORD shared = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    HANDLE left = CreateFileA(input, FILE_READ_ATTRIBUTES, shared, NULL,
-                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    HANDLE right = CreateFileA(output, FILE_READ_ATTRIBUTES, shared, NULL,
-                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    BY_HANDLE_FILE_INFORMATION a, b;
-    bool same = left != INVALID_HANDLE_VALUE && right != INVALID_HANDLE_VALUE &&
-        GetFileInformationByHandle(left, &a) && GetFileInformationByHandle(right, &b) &&
-        a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
-        a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow;
-    if (left != INVALID_HANDLE_VALUE) CloseHandle(left);
-    if (right != INVALID_HANDLE_VALUE) CloseHandle(right);
-    return same;
-#else
-    struct stat a, b;
-    return stat(input, &a) == 0 && stat(output, &b) == 0 &&
-        a.st_dev == b.st_dev && a.st_ino == b.st_ino;
-#endif
 }
 
 int main(int argc, char **argv) {
@@ -211,7 +157,11 @@ int main(int argc, char **argv) {
 
     size_t len = 0;
     forge_set_diagnostics_json(diagnostics_json);
-    char *src = read_file(input, &len);
+    char *src = forge_read_source(input, &len);
+    if (!src) {
+        fprintf(stderr, "forge: cannot read input file '%s'\n", input);
+        return 1;
+    }
 
     Lexer lx;
     lexer_init(&lx, src, len);
@@ -245,40 +195,19 @@ int main(int argc, char **argv) {
         inferred_output = default_output(input);
         output = inferred_output;
     }
-    if (same_file(input, output) || same_file(input, header))
-        forge_die("output would overwrite input; use a different filename");
-    if (lib_mode && output && header && same_file(output, header))
-        forge_die("library C/archive output and header must use different files");
-    if (emit_js) {
-        if (lib_mode || cfg.emit_c_only || !output || link_lib_count) forge_die("--emit-js requires -o and cannot be combined with native library options");
-        /* Backend capability checks can fail during generation. Complete that
-         * work before opening the destination so a rejected native construct
-         * does not truncate a user's existing JavaScript file. */
-        FILE *staged_js = tmpfile();
-        if (!staged_js) forge_die("cannot stage JavaScript output");
-        codegen_emit_js(&prog, staged_js);
-        if (fflush(staged_js) != 0 || ferror(staged_js) || fseek(staged_js, 0, SEEK_SET) != 0)
-            forge_die("cannot stage JavaScript output");
-        FILE *out_js = fopen(output, "wb");
-        if (!out_js) forge_die("cannot open JavaScript output");
-        char buffer[8192];
-        size_t bytes;
-        while ((bytes = fread(buffer, 1, sizeof(buffer), staged_js)) != 0)
-            if (fwrite(buffer, 1, bytes, out_js) != bytes) forge_die("cannot write JavaScript output");
-        if (ferror(staged_js)) forge_die("cannot read staged JavaScript output");
-        int staged_result = fclose(staged_js);
-        int output_result = fclose(out_js);
-        if (staged_result != 0 || output_result != 0) forge_die("cannot write JavaScript output");
-    } else if (lib_mode) {
-        if (!output) {
-            fprintf(stderr, "forge: library mode requires -o\n");
-            rc = 1;
-        } else {
-            rc = forge_driver_compile_library(&prog, output, header, &cfg);
-        }
-    } else {
-        rc = forge_driver_compile_program(&prog, output, &cfg);
+    if (output && !lib_mode && !emit_js && !cfg.emit_c_only &&
+        forge_native_output_needs_exe(output)) {
+        size_t len = strlen(output);
+        inferred_output = malloc(len + sizeof(".exe"));
+        if (!inferred_output) forge_die("out of memory");
+        memcpy(inferred_output, output, len);
+        memcpy(inferred_output + len, ".exe", sizeof(".exe"));
+        output = inferred_output;
     }
+    if (emit_js && (lib_mode || cfg.emit_c_only || !output || link_lib_count))
+        forge_die("--emit-js requires -o and cannot be combined with native library options");
+    if (lib_mode && !output) forge_die("library mode requires -o");
+    rc = forge_write_outputs(&prog, output, lib_mode ? header : NULL, emit_js, &cfg);
 
     program_free(&prog);
     free(src);

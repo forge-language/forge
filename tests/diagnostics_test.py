@@ -1,6 +1,7 @@
 """Check exact compiler-owned source ranges, including imported and Unicode text."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -24,7 +25,7 @@ def position(text, offset):
 
 class DiagnosticsTests(unittest.TestCase):
     def check(self, text, target, *, occurrence=0, files=None, origin=None,
-              entry='entry.fg', phase='semantic', message=None):
+              entry='entry.fg', phase='semantic', message=None, legacy_prefix=None):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             path = work / entry
@@ -52,7 +53,7 @@ class DiagnosticsTests(unittest.TestCase):
             # Existing callers keep their original first diagnostic line.
             legacy = subprocess.run([config.forge, str(path), '--check'],
                                     capture_output=True, text=True, timeout=20)
-            prefix = 'forge: parse error at ' if phase == 'parse' else 'forge: semantic: '
+            prefix = legacy_prefix or ('forge: parse error at ' if phase == 'parse' else 'forge: semantic: ')
             self.assertTrue(legacy.stderr.startswith(prefix), legacy.stderr)
             self.assertIn('forge: location: ' + str(work / (origin or entry)), legacy.stderr)
             return diagnostic
@@ -156,6 +157,42 @@ native main { return pick("bad"); }
 
     def test_utf16_parse_error(self):
         self.check('native main { let x:int="한😀" + ;return 0;}', ';', phase='parse')
+
+    def test_lexical_diagnostics(self):
+        self.check('import leaf; native main {return 0;}', '9223372036854775808',
+                   files={'leaf.fg': 'const X=9223372036854775808;'}, origin='leaf.fg',
+                   phase='lex', message='out of range', legacy_prefix='forge:1:9:')
+        self.check('native main {println("한😀"); 😀;}', '😀', occurrence=1,
+                   phase='lex', message="unexpected character '😀'", legacy_prefix='forge: unexpected character')
+        self.check('native main {\r\nprintln("one\\\ntwo', '"one\\\ntwo', phase='lex',
+                   message='unterminated string', legacy_prefix='forge: fatal: unterminated string')
+        self.check('native main {\nprintln("one\\\ntwo"); @;}', '@', phase='lex',
+                   legacy_prefix="forge: unexpected character '@' at 3:8")
+
+    def test_unexpected_byte_is_valid_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'entry.fg'
+            for raw in (b'\0', b'\xff', b'\xf0\x9f'):
+                path.write_bytes(b'native main {' + raw)
+                result = subprocess.run([config.forge, str(path), '--check', '--diagnostics-json'],
+                                        capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 1)
+                diagnostic = json.loads(result.stderr)
+                self.assertEqual(diagnostic['phase'], 'lex')
+                self.assertEqual(diagnostic['message'], f'unexpected byte 0x{raw[0]:02X}')
+                self.assertEqual(diagnostic['range'], {'start': {'line': 0, 'character': 13},
+                                                       'end': {'line': 0, 'character': 14}})
+
+    @unittest.skipUnless(os.name == 'posix', 'byte filenames are a POSIX feature')
+    def test_non_utf8_path_keeps_diagnostic_readable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(os.fsencode(directory), b'entry-\xff.fg')
+            with open(path, 'wb') as source:
+                source.write(b'native main { @ }')
+            result = subprocess.run([config.forge, path, '--check', '--diagnostics-json'],
+                                    capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stderr)['file'], directory + '/entry-\ufffd.fg')
 
     def test_for_step_identifier(self):
         self.check('native main {for(let i:int=0;i<1; absent=i+1){}return 0;}',

@@ -97,6 +97,20 @@ class SemanticContractTests(unittest.TestCase):
                    'native main{let n:int=opaque.external("x",1,callback);return n;}',
                    binary=True)
 
+    def test_shared_constant_dependencies_and_lexical_rechecks(self) -> None:
+        constants = 'const LEAF=1;const C0=LEAF;'
+        constants += ''.join(f'const C{i}=C{i-1}+C{i-1};' for i in range(1, 45))
+        self.check(constants + 'native main{return C44;}')
+        self.check(constants + 'fn typed(LEAF:float):float{return C44;}'
+                   'native main{{let LEAF:string="bad";return C44;}}', 'non-numeric operand')
+        aliases = 'const BASE="global";const LEFT=BASE;const ROOT=LEFT;'
+        self.check(aliases + 'native main{own let BASE="local";println(ROOT);'
+                   'send 0,Text,move BASE;println(ROOT);}', 'moved owned value')
+        self.check(aliases + 'native main{own let text="local";{borrow let BASE=text;'
+                   'let escape:string=ROOT;}}', 'shared borrow')
+        self.check(aliases + 'native main{own let BASE="local";while(1){'
+                   'println(ROOT);send 0,Text,move BASE;}}', 'moved owned value')
+
     def test_signature_error_points_to_argument_or_callee(self) -> None:
         self.check('import strings;native main{str_len("a",1);return 0;}',
                    'wrong argument count', target='str_len')

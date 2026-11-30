@@ -68,7 +68,7 @@ function(forge_add_executable NAME SOURCE)
     #           EXTRA_DEPENDS <extra build-order dependencies...>
     cmake_parse_arguments(FAE "" "" "EXTRA_ARGS;EXTRA_DEPENDS" ${ARGN})
 
-    set(gen_bin "${CMAKE_BINARY_DIR}/bin/${NAME}")
+    set(gen_bin "${CMAKE_BINARY_DIR}/bin/${NAME}${CMAKE_EXECUTABLE_SUFFIX}")
 
     # See forge_add_library's comment: in-tree bin/ already exists (created
     # by the `forge` executable target this custom command depends on);

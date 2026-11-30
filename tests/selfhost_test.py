@@ -62,6 +62,26 @@ class SelfHostedCompilerTests(unittest.TestCase):
         self.run_binary(self.directory / self.source.stem)
         self.assertFalse((self.directory / 'INJECTED').exists())
 
+    def test_native_output_uses_platform_effective_name(self):
+        folder = self.directory / 'quarterly.v2'
+        folder.mkdir()
+        output = folder / 'summary'
+        effective = output.with_suffix('.exe') if os.name == 'nt' else output
+        result = self.invoke(self.source, '-o', output, *self.native_flags())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.run_binary(effective)
+
+        # The compiler accepts source files with any extension. On Windows
+        # the extensionless argument names the same target as summary.exe.
+        if os.name == 'nt':
+            alternate_input = folder / 'report.exe'
+            original = self.source.read_bytes()
+            alternate_input.write_bytes(original)
+            result = self.invoke(alternate_input, '-o', folder / 'report', *self.native_flags())
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('input', result.stderr)
+            self.assertEqual(alternate_input.read_bytes(), original)
+
     def test_explicit_output_and_compiler_argv(self):
         output = self.directory / 'native output;$(touch INJECTED)'
         wrapper = self.directory / 'cc wrapper;$(touch INJECTED)'
@@ -76,7 +96,9 @@ class SelfHostedCompilerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.run_binary(output)
         args = json.loads(record.read_text())
-        self.assertIn(str(output), args)
+        produced = Path(args[args.index('-o') + 1])
+        self.assertNotEqual(produced, output)
+        self.assertFalse(produced.exists())
         self.assertEqual(args[args.index('-I') + 1], str(Path(config.root) / 'include'))
         self.assertEqual(args[args.index('-L') + 1], config.lib_dir)
         self.assertLess(args.index('-lforge_runtime'), args.index('-lforge_std'))
@@ -95,6 +117,15 @@ class SelfHostedCompilerTests(unittest.TestCase):
                 self.assertIn('int main(', (self.directory / name).read_text())
         self.assertFalse((self.directory / self.source.stem).exists())
 
+    def test_headers_follow_parsed_imports(self):
+        self.source.write_text('import    strings;\nnative main { println(str_len("import compiler_output")); }\n')
+        output = self.directory / 'imports.c'
+        result = self.invoke(self.source, '-o', output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = output.read_text()
+        self.assertIn('#include "forge/string.h"', generated)
+        self.assertNotIn('#include <forge/compiler_output.h>', generated)
+
     def test_cli_errors(self):
         for args in [[], ['missing.fg'], [self.source, '--unknown'],
                      [self.source, '--emit-js'], [self.source, self.source],
@@ -105,6 +136,17 @@ class SelfHostedCompilerTests(unittest.TestCase):
                 result = self.invoke(*args)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('forge-fg:', result.stderr)
+
+    def test_embedded_nul_preserves_output(self):
+        self.source.write_bytes(self.source.read_bytes() + b'\x00')
+        output = self.directory / 'existing'
+        output.write_bytes(b'original')
+        for flags in (['--emit-c'], self.native_flags()):
+            with self.subTest(flags=flags):
+                result = self.invoke(self.source, '-o', output, *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('NUL', result.stderr)
+                self.assertEqual(output.read_bytes(), b'original')
 
     def test_no_source_overwrite(self):
         original = self.source.read_bytes()
@@ -136,15 +178,19 @@ class SelfHostedCompilerTests(unittest.TestCase):
                              '--lib-dir', config.lib_dir, '--cc', '/missing/compiler')
         self.assertNotEqual(result.returncode, 0)
         wrapper = self.directory / 'failing cc'
+        output = self.directory / 'previous binary'
+        output.write_bytes(b'original')
         record = self.directory / 'failed-argv.json'
         wrapper.write_text('#!' + sys.executable + '\n'
                            'import json,sys\n'
+                           'open(sys.argv[sys.argv.index("-o")+1],"wb").write(b"incomplete")\n'
                            'open(' + repr(str(record)) + ',"w").write(json.dumps(sys.argv[1:]))\n'
                            'sys.exit(13)\n')
         wrapper.chmod(0o755)
-        result = self.invoke(self.source, '--forge-root', config.root,
+        result = self.invoke(self.source, '-o', output, '--forge-root', config.root,
                              '--lib-dir', config.lib_dir, '--cc', wrapper)
         self.assertEqual(result.returncode, 13, result.stderr)
+        self.assertEqual(output.read_bytes(), b'original')
         args = json.loads(record.read_text())
         self.assertFalse(Path(args[args.index('c') + 1]).exists())
 
@@ -165,17 +211,21 @@ class SelfHostedCompilerTests(unittest.TestCase):
         prefix = self.directory / 'install prefix ; $'
         (prefix / 'bin').mkdir(parents=True)
         (prefix / 'include').symlink_to(Path(config.root) / 'include', target_is_directory=True)
-        (prefix / 'lib').symlink_to(Path(config.lib_dir), target_is_directory=True)
         executable = prefix / 'bin' / 'forge-fg'
         shutil.copy2(config.forge, executable)
         env = dict(os.environ)
         env.pop('FORGE_ROOT', None)
         env['CC'] = config.cc
-        result = subprocess.run([str(executable), str(self.source), '-o', 'inferred'],
-                                cwd=self.directory, text=True, capture_output=True,
-                                timeout=30, env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.run_binary(self.directory / 'inferred')
+        for subdir in ('lib', 'lib64'):
+            with self.subTest(subdir=subdir):
+                archives = prefix / subdir
+                archives.symlink_to(Path(config.lib_dir), target_is_directory=True)
+                result = subprocess.run([str(executable), str(self.source), '-o', 'inferred'],
+                                        cwd=self.directory, text=True, capture_output=True,
+                                        timeout=30, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.run_binary(self.directory / 'inferred')
+                archives.unlink()
 
     def test_language_subset_and_structure_errors(self):
         for source in ['native main { println("x");', 'native main { return (0; }',

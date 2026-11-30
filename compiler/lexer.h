@@ -42,17 +42,18 @@ typedef struct {
     ForgeStr lexeme;
     int64_t int_val;
     double float_val;
-    int line;
-    int col;
+    size_t line;
+    size_t col;
     size_t start, end;
 } Token;
 
 typedef struct {
     const char *src;
+    SourceFile *source; /* Borrowed during parse_program_named. */
     size_t pos;
     size_t len;
-    int line;
-    int col;
+    size_t line;
+    size_t col;
     size_t token_start;
     Token last;
     Token current;
