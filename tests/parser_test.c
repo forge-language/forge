@@ -19,6 +19,16 @@ static void check_name(ForgeStr name, const char *prefix, size_t index) {
     CHECK(forge_str_eq(name, forge_str(expected)));
 }
 int main(void) {
+    const char keyword_edges[] = "i if ifx If continu continue continues supervisor supervisors";
+    const TokenKind expected[] = {
+        TOK_IDENT, TOK_KW_IF, TOK_IDENT, TOK_IDENT, TOK_IDENT, TOK_KW_CONTINUE,
+        TOK_IDENT, TOK_KW_SUPERVISOR, TOK_IDENT, TOK_EOF
+    };
+    Lexer lx;
+    lexer_init(&lx, keyword_edges, sizeof(keyword_edges) - 1);
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i)
+        CHECK(lexer_next(&lx).kind == expected[i]);
+
     /* Cross every geometric capacity boundary up to 64, using independent
      * lists and interleaved external and normal functions in one list. */
     const size_t count = 65;
@@ -35,7 +45,6 @@ int main(void) {
     for (size_t i = 0; i < count; ++i)
         append("import module%zu; export fn exported%zu() {}\n", i, i);
     append("}\n");
-    Lexer lx;
     lexer_init(&lx, source, used);
     Program p = parse_program(&lx);
     CHECK(p.import_count == count && p.path_import_count == count);

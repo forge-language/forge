@@ -46,31 +46,65 @@ static void skip_ws(Lexer *lx) {
 }
 
 static TokenKind keyword_kind(ForgeStr s) {
-    struct { const char *kw; TokenKind kind; } kws[] = {
-        {"process", TOK_KW_PROCESS}, {"coroutine", TOK_KW_COROUTINE},
-        {"supervisor", TOK_KW_SUPERVISOR}, {"spawn", TOK_KW_SPAWN},
-        {"send", TOK_KW_SEND}, {"recv", TOK_KW_RECV}, {"yield", TOK_KW_YIELD},
-        {"on", TOK_KW_ON}, {"receive", TOK_KW_RECEIVE},
-        {"let", TOK_KW_LET}, {"mut", TOK_KW_MUT},
-        {"fn", TOK_KW_FN}, {"return", TOK_KW_RETURN},
-        {"if", TOK_KW_IF}, {"else", TOK_KW_ELSE}, {"while", TOK_KW_WHILE},
-        {"for", TOK_KW_FOR}, {"break", TOK_KW_BREAK}, {"continue", TOK_KW_CONTINUE},
-        {"struct", TOK_KW_STRUCT}, {"enum", TOK_KW_ENUM},
-        {"native", TOK_KW_NATIVE}, {"extern", TOK_KW_EXTERN},
-        {"true", TOK_KW_TRUE}, {"false", TOK_KW_FALSE},
-        {"int", TOK_KW_INT}, {"float", TOK_KW_FLOAT},
-        {"bool", TOK_KW_BOOL}, {"string", TOK_KW_STRING}, {"void", TOK_KW_VOID},
-        {"ptr", TOK_KW_PTR},
-        {"restart", TOK_KW_RESTART},
-        {"import", TOK_KW_IMPORT},
-        {"library", TOK_KW_LIBRARY},
-        {"export", TOK_KW_EXPORT},
-        {"own", TOK_KW_OWN}, {"move", TOK_KW_MOVE}, {"await", TOK_KW_AWAIT},
-        {"match", TOK_KW_MATCH}, {"const", TOK_KW_CONST},
-    };
-    for (size_t i = 0; i < sizeof(kws) / sizeof(kws[0]); i++) {
-        ForgeStr kw = forge_str(kws[i].kw);
-        if (forge_str_eq(s, kw)) return kws[i].kind;
+    switch (s.len) {
+    case 2:
+        if (forge_str_eq(s, forge_str("on"))) return TOK_KW_ON;
+        if (forge_str_eq(s, forge_str("fn"))) return TOK_KW_FN;
+        if (forge_str_eq(s, forge_str("if"))) return TOK_KW_IF;
+        break;
+    case 3:
+        if (forge_str_eq(s, forge_str("let"))) return TOK_KW_LET;
+        if (forge_str_eq(s, forge_str("mut"))) return TOK_KW_MUT;
+        if (forge_str_eq(s, forge_str("for"))) return TOK_KW_FOR;
+        if (forge_str_eq(s, forge_str("int"))) return TOK_KW_INT;
+        if (forge_str_eq(s, forge_str("ptr"))) return TOK_KW_PTR;
+        if (forge_str_eq(s, forge_str("own"))) return TOK_KW_OWN;
+        break;
+    case 4:
+        if (forge_str_eq(s, forge_str("send"))) return TOK_KW_SEND;
+        if (forge_str_eq(s, forge_str("recv"))) return TOK_KW_RECV;
+        if (forge_str_eq(s, forge_str("else"))) return TOK_KW_ELSE;
+        if (forge_str_eq(s, forge_str("enum"))) return TOK_KW_ENUM;
+        if (forge_str_eq(s, forge_str("true"))) return TOK_KW_TRUE;
+        if (forge_str_eq(s, forge_str("bool"))) return TOK_KW_BOOL;
+        if (forge_str_eq(s, forge_str("void"))) return TOK_KW_VOID;
+        if (forge_str_eq(s, forge_str("move"))) return TOK_KW_MOVE;
+        break;
+    case 5:
+        if (forge_str_eq(s, forge_str("spawn"))) return TOK_KW_SPAWN;
+        if (forge_str_eq(s, forge_str("yield"))) return TOK_KW_YIELD;
+        if (forge_str_eq(s, forge_str("while"))) return TOK_KW_WHILE;
+        if (forge_str_eq(s, forge_str("break"))) return TOK_KW_BREAK;
+        if (forge_str_eq(s, forge_str("false"))) return TOK_KW_FALSE;
+        if (forge_str_eq(s, forge_str("float"))) return TOK_KW_FLOAT;
+        if (forge_str_eq(s, forge_str("await"))) return TOK_KW_AWAIT;
+        if (forge_str_eq(s, forge_str("match"))) return TOK_KW_MATCH;
+        if (forge_str_eq(s, forge_str("const"))) return TOK_KW_CONST;
+        break;
+    case 6:
+        if (forge_str_eq(s, forge_str("return"))) return TOK_KW_RETURN;
+        if (forge_str_eq(s, forge_str("struct"))) return TOK_KW_STRUCT;
+        if (forge_str_eq(s, forge_str("native"))) return TOK_KW_NATIVE;
+        if (forge_str_eq(s, forge_str("extern"))) return TOK_KW_EXTERN;
+        if (forge_str_eq(s, forge_str("string"))) return TOK_KW_STRING;
+        if (forge_str_eq(s, forge_str("import"))) return TOK_KW_IMPORT;
+        if (forge_str_eq(s, forge_str("export"))) return TOK_KW_EXPORT;
+        break;
+    case 7:
+        if (forge_str_eq(s, forge_str("process"))) return TOK_KW_PROCESS;
+        if (forge_str_eq(s, forge_str("receive"))) return TOK_KW_RECEIVE;
+        if (forge_str_eq(s, forge_str("restart"))) return TOK_KW_RESTART;
+        if (forge_str_eq(s, forge_str("library"))) return TOK_KW_LIBRARY;
+        break;
+    case 8:
+        if (forge_str_eq(s, forge_str("continue"))) return TOK_KW_CONTINUE;
+        break;
+    case 9:
+        if (forge_str_eq(s, forge_str("coroutine"))) return TOK_KW_COROUTINE;
+        break;
+    case 10:
+        if (forge_str_eq(s, forge_str("supervisor"))) return TOK_KW_SUPERVISOR;
+        break;
     }
     return TOK_IDENT;
 }
