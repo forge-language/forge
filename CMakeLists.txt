@@ -44,7 +44,7 @@ foreach(component IN ITEMS runtime stdlib)
 endforeach()
 set(FORGE_CC_ARGS --cc "${CMAKE_C_COMPILER}")
 add_executable(forge compiler/main.c compiler/source.c compiler/lexer.c compiler/parser.c
-    compiler/ast.c compiler/semantic.c compiler/codegen.c compiler/codegen_js.c compiler/mod_registry.c
+    compiler/ast.c compiler/semantic.c compiler/c_names.c compiler/codegen.c compiler/codegen_js.c compiler/mod_registry.c
     compiler/module_loader.c compiler/symbols.c compiler/optimize.c compiler/driver.c)
 target_include_directories(forge PRIVATE compiler "${FORGE_ROOT_DIR}/include")
 target_link_libraries(forge PRIVATE forge_runtime)

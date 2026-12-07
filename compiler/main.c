@@ -11,6 +11,7 @@
 #include "lexer.h"
 #include "parser.h"
 #include "codegen.h"
+#include "c_names.h"
 #include "optimize.h"
 #include "module_loader.h"
 #include "driver.h"
@@ -269,15 +270,21 @@ int main(int argc, char **argv) {
         int staged_result = fclose(staged_js);
         int output_result = fclose(out_js);
         if (staged_result != 0 || output_result != 0) forge_die("cannot write JavaScript output");
-    } else if (lib_mode) {
-        if (!output) {
-            fprintf(stderr, "forge: library mode requires -o\n");
-            rc = 1;
-        } else {
-            rc = forge_driver_compile_library(&prog, output, header, &cfg);
-        }
     } else {
-        rc = forge_driver_compile_program(&prog, output, &cfg);
+        /* JS emission prefixes every name; native C keeps ordinary names and
+         * escapes only those that collide with C or runtime identifiers. */
+        ForgeCNames c_names = forge_escape_c_names(&prog);
+        if (lib_mode) {
+            if (!output) {
+                fprintf(stderr, "forge: library mode requires -o\n");
+                rc = 1;
+            } else {
+                rc = forge_driver_compile_library(&prog, output, header, &cfg);
+            }
+        } else {
+            rc = forge_driver_compile_program(&prog, output, &cfg);
+        }
+        forge_c_names_free(&c_names);
     }
 
     program_free(&prog);
