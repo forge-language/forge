@@ -253,7 +253,14 @@ static ForgeType expression(Check *c, Expr *e) {
         t = call(c, e->as.qual_call.module, e->as.qual_call.name, e->as.qual_call.args, e->as.qual_call.arg_count, location); break;
     case EXPR_BINARY: {
         ForgeType a = expression(c, e->as.binary.left), b = expression(c, e->as.binary.right);
-        if (!numeric(a) || !numeric(b)) error(forge_str("operator"), "non-numeric operand for");
+        static const char *const spelling[] = { [BIN_ADD] = "+", [BIN_SUB] = "-", [BIN_MUL] = "*",
+            [BIN_DIV] = "/", [BIN_MOD] = "%", [BIN_EQ] = "==", [BIN_NE] = "!=", [BIN_LT] = "<",
+            [BIN_LE] = "<=", [BIN_GT] = ">", [BIN_GE] = ">=", [BIN_AND] = "&&", [BIN_OR] = "||" };
+        if (!numeric(a) || !numeric(b))
+            error(forge_str(spelling[e->as.binary.op]),
+                  a.kind == TY_STRING || b.kind == TY_STRING
+                      ? "non-numeric operand (strings use str_concat or str_eq) for operator"
+                      : "non-numeric operand for operator");
         if (e->as.binary.op == BIN_MOD && (a.kind == TY_FLOAT || b.kind == TY_FLOAT))
             error(forge_str("%"), "non-integer operand for");
         t = e->as.binary.op >= BIN_EQ ? forge_type_bool() :
