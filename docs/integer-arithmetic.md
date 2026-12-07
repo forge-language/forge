@@ -2,7 +2,9 @@
 
 Stage0's native and JavaScript backends use signed 64-bit integers. Addition,
 subtraction and multiplication wrap modulo 2^64, interpreted as a signed result.
-The optimizer applies the same rule to constants. Unary negation and compound
+The optimizer applies the same rule to constants. Unary negation of a literal
+folds into the literal; any other `-x` lowers to `-1 * x`, which wraps like
+`0 - x` for integers and also flips the sign of a floating-point zero. Compound
 assignments lower through these operations.
 
 ```forge
