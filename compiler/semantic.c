@@ -15,11 +15,11 @@ typedef struct {
     ForgeStr module;
     ProcessDecl *process;
     Local *locals;
-    size_t count, capacity;
+    size_t count, capacity, scope;
     ForgeLocalIndex local_index;
     ForgeType result;
     unsigned loops, depth;
-    bool coroutine;
+    bool coroutine, keep_scope;
     ForgeConstIndex constants;
     ForgeFunctionIndex functions, library_functions;
     ForgeFunctionIndex *module_functions;
@@ -59,6 +59,12 @@ static Local *local(Check *c, ForgeStr name) {
      * bindings. The index itself never retains this reallocatable pointer. */
     size_t i = forge_local_find(&c->local_index, c->locals, c->count, sizeof(*c->locals), name);
     return i == SIZE_MAX ? NULL : &c->locals[i];
+}
+/* C, JavaScript and Go reject a second binding of one name in one block;
+ * nested blocks may shadow. Function parameters share the body's block. */
+static void declare_checked(Check *c, ForgeStr name, SourceSpan location) {
+    for (size_t i = c->scope; i < c->count; ++i)
+        if (forge_str_eq(c->locals[i].name, name)) error(name, "duplicate binding in the same scope for");
 }
 static void declare(Check *c, ForgeStr name, ForgeType t, bool initialized) {
     c->locals = forge_array_reserve(c->locals, c->count, &c->capacity, sizeof(*c->locals), 16);
@@ -312,6 +318,7 @@ static void statement(Check *c, Stmt *s) {
         if (s->as.let.init) require(s->as.let.type, expression(c, s->as.let.init), s->as.let.name, s->as.let.init->span);
         if (s->as.let.owned_ && (s->as.let.type.kind!=TY_STRING || !s->as.let.init))
             error(s->as.let.name,"owned bindings require initialized strings for");
+        declare_checked(c, s->as.let.name, location);
         declare(c, s->as.let.name, s->as.let.type, s->as.let.init != NULL);
         c->locals[c->count-1].owned=s->as.let.owned_; break;
     case STMT_ASSIGN: {
@@ -359,7 +366,8 @@ static void statement(Check *c, Stmt *s) {
         free(after); free(before); break;
     }
     case STMT_FOR: {
-        size_t outer = c->count;
+        size_t outer = c->count, outer_scope = c->scope;
+        c->scope = outer;
         if (s->as.for_stmt.init) statement(c, s->as.for_stmt.init);
         condition(c, s->as.for_stmt.cond);
         size_t n = c->count; bool *before = snapshot(c);
@@ -374,7 +382,8 @@ static void statement(Check *c, Stmt *s) {
         }
         --c->loops;
         for (size_t i=0;i<n;++i) c->locals[i].initialized=before[i] && after[i];
-        free(after); free(before); forge_local_truncate(&c->local_index, outer); c->count = outer; break;
+        free(after); free(before); forge_local_truncate(&c->local_index, outer); c->count = outer;
+        c->scope = outer_scope; break;
     }
     case STMT_BREAK: case STMT_CONTINUE:
         if (!c->loops) error(forge_str("loop control"), "outside loop");
@@ -436,14 +445,20 @@ static void statement(Check *c, Stmt *s) {
 static void block(Check *c, Block *b) {
     if (!b) return;
     if (++c->depth > 2000) forge_die("semantic block nesting limit exceeded");
-    size_t count = c->count;
+    size_t count = c->count, scope = c->scope;
+    if (!c->keep_scope) c->scope = count;
+    c->keep_scope = false;
     for (Stmt *s = b->first; s; s = s->next) statement(c, s);
-    forge_local_truncate(&c->local_index, count); c->count = count;
+    forge_local_truncate(&c->local_index, count); c->count = count; c->scope = scope;
     --c->depth;
 }
 static void body(Check *c, Param *params, Block *b, ForgeType result) {
-    forge_local_truncate(&c->local_index, 0); c->count = 0; c->loops = 0; c->result = result;
-    for (Param *p = params; p; p = p->next) declare(c, p->name, p->type, true);
+    forge_local_truncate(&c->local_index, 0); c->count = 0; c->scope = 0; c->loops = 0; c->result = result;
+    for (Param *p = params; p; p = p->next) {
+        declare_checked(c, p->name, p->span);
+        declare(c, p->name, p->type, true);
+    }
+    c->keep_scope = true;
     block(c, b);
 }
 /* Reachability summarizes exits rather than searching for a return token.
