@@ -1059,6 +1059,29 @@ native main {
                 self.assertEqual(rejected.returncode, 1)
                 self.assertIn(f'maximum {limit}', rejected.stderr)
 
+    def test_println_prebuilt_library_float_arithmetic(self):
+        # A prebuilt library is visible only through its C header, so its
+        # result types are unknown to codegen. Arithmetic on such a call used
+        # to print through fr_print_int and truncated 3.5 to 3.
+        temp = Path(self.temp.name)
+        library, app = temp / 'out', temp / 'app'
+        library.mkdir()
+        app.mkdir()
+        (temp / 'fl.fg').write_text('library fl { export fn half(n: float): float { return n / 2.0; }\n'
+                                     'export fn three(): int { return 3; } }')
+        result = self.invoke(temp / 'fl.fg', '--lib', '-o', library / 'libfl.a', '--header', library / 'fl.h',
+                             '--cc', config.cc, '--forge-root', config.root, '--lib-dir', config.lib_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (app / 'main.fg').write_text('import fl; native main { println(fl.half(5.0) + 1, " ", fl.half(1.0), '
+                                     '" ", fl.three() * 2, " ", fl.three() + 0.25); return 0; }')
+        binary = app / 'main'
+        result = self.invoke(app / 'main.fg', '-o', binary, '-I', library, '-L', library, '-l', 'fl',
+                             '--cc', config.cc, '--forge-root', config.root, '--lib-dir', config.lib_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = subprocess.run([str(binary)], text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '3.5 0.5 6 3.25\n')
+
 
 if __name__ == '__main__':
     unittest.main()

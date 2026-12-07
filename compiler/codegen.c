@@ -497,11 +497,6 @@ static bool cg_static_type(Codegen *cg, Expr *e, ForgeType *out, unsigned depth)
     return false;
 }
 
-static bool cg_expr_is_float(Codegen *cg, Expr *e) {
-    ForgeType t;
-    return cg_static_type(cg, e, &t, 0) && t.kind == TY_FLOAT;
-}
-
 static int cg_expr_is_string(Codegen *cg, Expr *e) {
     return cg_expr_str_kind(cg, e) == CG_STR_YES;
 }
@@ -741,9 +736,14 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
                 if (i > 0) fputs(" ", cg->out);
                 switch (cg_expr_str_kind(cg, arg)) {
                 case CG_STR_YES: fputs("fr_print_str(", cg->out); break;
-                case CG_STR_NO:
-                    fputs(cg_expr_is_float(cg, arg) ? "__forge_print_f64(" : "fr_print_int(", cg->out);
+                case CG_STR_NO: {
+                    /* A statically unknown operand (an external library
+                     * call inside arithmetic, say) defers to the C type. */
+                    ForgeType known;
+                    if (!cg_static_type(cg, arg, &known, 0)) fputs("FORGE_PRINT_AUTO(", cg->out);
+                    else fputs(known.kind == TY_FLOAT ? "__forge_print_f64(" : "fr_print_int(", cg->out);
                     break;
+                }
                 /* Declaration not visible here (external library function):
                  * let the C compiler pick the printer from the real type
                  * instead of guessing from the function's name. */
@@ -1741,6 +1741,10 @@ static bool cg_int_range(const Expr *e, CgIntRange *range) {
     if (e->as.binary.op == BIN_SUB)
         return cg_range_sub(a.low, b.high, &range->low) &&
                cg_range_sub(a.high, b.low, &range->high);
+    /* The parser lowers -x to -1 * x; give it the range 0 - x had. */
+    if (e->as.binary.op == BIN_MUL && a.low == -1 && a.high == -1)
+        return cg_range_sub(0, b.high, &range->low) &&
+               cg_range_sub(0, b.low, &range->high);
     return false;
 }
 
