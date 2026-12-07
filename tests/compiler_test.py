@@ -214,6 +214,22 @@ native main {
         for name in ['linux', 'errno', 'stdout', 'main', '__forge_tmp']:
             self.assertIn('fgu_' + name, generated)
 
+    def test_native_float_printing_matches_javascript_number_format(self):
+        source = '''fn half(x:float):float { return x / 2.0; }
+native main {
+    let f:float = 1; let g:float = 1.5;
+    println(f + 0.5); println(g * 2.0); println(7 / 2.0); println(0.1 + 0.2);
+    println(1000000000000000000000.0); println(100000000000000000000.0);
+    println(0.000001); println(0.0000001); println(-0.00000000025); println(half(3.0));
+    println(1.0 / 3.0); println(-0.0); println(3, 2.5, "s");
+    let big:float = 10.0; let i:int = 0; while (i < 300) { big = big * 10.0; i = i + 1; }
+    println(big); println(big * big); println(0.0 - big * big);
+    return 0;
+}'''
+        self.run_program(source, '1.5\n3\n3.5\n0.30000000000000004\n1e+21\n100000000000000000000\n'
+                         '0.000001\n1e-7\n-2.5e-10\n1.5\n0.3333333333333333\n0\n32.5s\n'
+                         '1.0000000000000002e+301\nInfinity\n-Infinity\n')
+
     def assert_user_name_escaped(self, name, generated):
         # A user binding spelled like a generated temporary is escaped before
         # C emission, so the temporary keeps its name and cannot collide.

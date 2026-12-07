@@ -685,7 +685,11 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
                 if (i > 0) fputs(" ", cg->out);
                 switch (cg_expr_str_kind(cg, arg)) {
                 case CG_STR_YES: fputs("fr_print_str(", cg->out); break;
-                case CG_STR_NO: fputs("fr_print_int(", cg->out); break;
+                /* Integers keep the direct printer; anything else (floats,
+                 * mixed arithmetic) lets C's static type select it. */
+                case CG_STR_NO:
+                    fputs(cg_expr_known_int(cg, arg) ? "fr_print_int(" : "FORGE_PRINT_AUTO(", cg->out);
+                    break;
                 /* Declaration not visible here (external library function):
                  * let the C compiler pick the printer from the real type
                  * instead of guessing from the function's name. */
@@ -2787,8 +2791,44 @@ static void emit_enums(Program *prog, FILE *out) {
  * prebuilt library). The C compiler knows their real prototype from the
  * generated header, so let it pick the printer rather than guessing here. */
 static void emit_print_auto_macro(FILE *out) {
+    /* Floats print like JavaScript's Number::toString (ECMA-262 6.1.6.1.20):
+     * the shortest decimal that round-trips, plain notation for exponents in
+     * [-7, 21), otherwise d.ddde+X. This keeps native and JS output equal. */
+    fputs("static void __forge_print_f64(double v) {\n"
+          "    if (v != v) { fputs(\"NaN\", stdout); return; }\n"
+          "    if (v == 0) { fputs(\"0\", stdout); return; }\n"
+          "    if (v - v != 0) { fputs(v < 0 ? \"-Infinity\" : \"Infinity\", stdout); return; }\n"
+          "    char sci[40], digits[24], out[48]; int precision = 1;\n"
+          "    for (; precision < 17; precision++) {\n"
+          "        snprintf(sci, sizeof(sci), \"%.*e\", precision - 1, v);\n"
+          "        if (strtod(sci, NULL) == v) break;\n"
+          "    }\n"
+          "    if (precision == 17) snprintf(sci, sizeof(sci), \"%.16e\", v);\n"
+          "    const char *p = sci; size_t o = 0, k = 0;\n"
+          "    if (*p == '-') out[o++] = *p++;\n"
+          "    for (; *p && *p != 'e'; p++) if (*p != '.') digits[k++] = *p;\n"
+          "    while (k > 1 && digits[k - 1] == '0') k--;\n"
+          "    int n = (int)strtol(p + 1, NULL, 10) + 1;\n"
+          "    if ((int)k <= n && n <= 21) {\n"
+          "        memcpy(out + o, digits, k); o += k;\n"
+          "        for (int z = (int)k; z < n; z++) out[o++] = '0';\n"
+          "    } else if (0 < n && n <= 21) {\n"
+          "        memcpy(out + o, digits, (size_t)n); o += (size_t)n; out[o++] = '.';\n"
+          "        memcpy(out + o, digits + n, k - (size_t)n); o += k - (size_t)n;\n"
+          "    } else if (-6 < n && n <= 0) {\n"
+          "        out[o++] = '0'; out[o++] = '.';\n"
+          "        for (int z = n; z < 0; z++) out[o++] = '0';\n"
+          "        memcpy(out + o, digits, k); o += k;\n"
+          "    } else {\n"
+          "        out[o++] = digits[0];\n"
+          "        if (k > 1) { out[o++] = '.'; memcpy(out + o, digits + 1, k - 1); o += k - 1; }\n"
+          "        o += (size_t)snprintf(out + o, sizeof(out) - o, \"e%c%d\", n - 1 < 0 ? '-' : '+', n - 1 < 0 ? 1 - n : n - 1);\n"
+          "    }\n"
+          "    fwrite(out, 1, o, stdout);\n"
+          "}\n", out);
     fputs("#define FORGE_PRINT_AUTO(x) _Generic((x), \\\n"
           "    char*: fr_print_str, const char*: fr_print_str, \\\n"
+          "    float: __forge_print_f64, double: __forge_print_f64, \\\n"
           "    default: fr_print_int)(x)\n", out);
 }
 
