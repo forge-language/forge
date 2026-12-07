@@ -248,6 +248,141 @@ static void escape_fn_body(Escaper *es, FnDecl *fn) {
     escape_block(es, &fn->body);
 }
 
+/* Coroutine locals live in one flat state struct, so a nested `let` that
+ * reuses a name would alias the outer binding's member (or clash in type with
+ * a sibling block's). Give every repeated declaration in a coroutine its own
+ * member, resolving uses lexically: `fgu_s<N>_<name>` cannot be produced by
+ * escape(), whose reserved inputs never start with `s<digit>`. */
+typedef struct { ForgeStr from, to; } Binding;
+typedef struct {
+    Escaper *es;
+    Binding *bindings;
+    size_t count, capacity;
+    ForgeStr *seen;
+    size_t seen_count, seen_capacity;
+    unsigned serial;
+} Alpha;
+
+static ForgeStr *alpha_lookup(Alpha *a, ForgeStr name) {
+    for (size_t i = a->count; i-- > 0;)
+        if (forge_str_eq(a->bindings[i].from, name)) return &a->bindings[i].to;
+    return NULL;
+}
+
+static void alpha_use(Alpha *a, ForgeStr *name) {
+    ForgeStr *to = alpha_lookup(a, *name);
+    if (to) *name = *to;
+}
+
+static void alpha_bind(Alpha *a, ForgeStr *name) {
+    bool repeated = false;
+    for (size_t i = 0; i < a->seen_count; i++)
+        if (forge_str_eq(a->seen[i], *name)) repeated = true;
+    ForgeStr from = *name;
+    if (repeated) {
+        char prefix[32];
+        int n = snprintf(prefix, sizeof(prefix), "fgu_s%u_", ++a->serial);
+        if (n < 0 || name->len > SIZE_MAX - (size_t)n - 1) forge_die("identifier too long");
+        char *data = (char *)malloc((size_t)n + name->len + 1);
+        if (!data) forge_die("out of memory");
+        memcpy(data, prefix, (size_t)n);
+        memcpy(data + n, name->data, name->len);
+        data[(size_t)n + name->len] = '\0';
+        Escaper *es = a->es;
+        es->owned = (char **)forge_array_reserve(es->owned, es->owned_count, &es->owned_cap,
+                                                 sizeof(*es->owned), 16);
+        es->owned[es->owned_count++] = data;
+        name->data = data;
+        name->len += (size_t)n;
+    } else {
+        a->seen = (ForgeStr *)forge_array_reserve(a->seen, a->seen_count, &a->seen_capacity,
+                                                  sizeof(*a->seen), 16);
+        a->seen[a->seen_count++] = from;
+    }
+    a->bindings = (Binding *)forge_array_reserve(a->bindings, a->count, &a->capacity,
+                                                 sizeof(*a->bindings), 16);
+    a->bindings[a->count++] = (Binding){ from, *name };
+}
+
+static void alpha_expr(Alpha *a, Expr *e) {
+    if (!e) return;
+    switch (e->kind) {
+    case EXPR_IDENT: alpha_use(a, &e->as.ident); break;
+    case EXPR_BINARY: alpha_expr(a, e->as.binary.left); alpha_expr(a, e->as.binary.right); break;
+    case EXPR_CALL:
+        for (size_t i = 0; i < e->as.call.arg_count; i++) alpha_expr(a, e->as.call.args[i]);
+        break;
+    case EXPR_QUAL_CALL:
+        for (size_t i = 0; i < e->as.qual_call.arg_count; i++) alpha_expr(a, e->as.qual_call.args[i]);
+        break;
+    case EXPR_INDEX: alpha_expr(a, e->as.index.base); alpha_expr(a, e->as.index.index); break;
+    case EXPR_FIELD: alpha_expr(a, e->as.field.base); break;
+    case EXPR_MOVE: alpha_expr(a, e->as.move_expr); break;
+    default: break;
+    }
+}
+
+static void alpha_block(Alpha *a, Block *b);
+
+static void alpha_stmt(Alpha *a, Stmt *s) {
+    switch (s->kind) {
+    case STMT_LET:
+        alpha_expr(a, s->as.let.init);
+        alpha_bind(a, &s->as.let.name);
+        break;
+    case STMT_EXPR: alpha_expr(a, s->as.expr); break;
+    case STMT_RETURN: alpha_expr(a, s->as.ret); break;
+    case STMT_IF:
+        alpha_expr(a, s->as.if_stmt.cond);
+        alpha_block(a, s->as.if_stmt.then_br);
+        alpha_block(a, s->as.if_stmt.else_br);
+        break;
+    case STMT_WHILE:
+        alpha_expr(a, s->as.while_stmt.cond);
+        alpha_block(a, s->as.while_stmt.body);
+        break;
+    case STMT_FOR: {
+        size_t mark = a->count;
+        if (s->as.for_stmt.init) alpha_stmt(a, s->as.for_stmt.init);
+        alpha_expr(a, s->as.for_stmt.cond);
+        alpha_block(a, s->as.for_stmt.body);
+        if (s->as.for_stmt.step) alpha_stmt(a, s->as.for_stmt.step);
+        a->count = mark;
+        break;
+    }
+    case STMT_SPAWN:
+        for (size_t i = 0; i < s->as.spawn.arg_count; i++) alpha_expr(a, s->as.spawn.args[i]);
+        break;
+    case STMT_SEND: alpha_expr(a, s->as.send.target); alpha_expr(a, s->as.send.value); break;
+    case STMT_ASSIGN:
+        alpha_expr(a, s->as.assign.value);
+        alpha_use(a, &s->as.assign.name);
+        break;
+    case STMT_BLOCK: alpha_block(a, s->as.block); break;
+    case STMT_AWAIT: alpha_expr(a, s->as.await_expr); break;
+    case STMT_MATCH:
+        alpha_expr(a, s->as.match_stmt.scrutinee);
+        for (MatchArm *arm = s->as.match_stmt.arms; arm; arm = arm->next) alpha_block(a, arm->body);
+        break;
+    default: break;
+    }
+}
+
+static void alpha_block(Alpha *a, Block *b) {
+    if (!b) return;
+    size_t mark = a->count;
+    for (Stmt *s = b->first; s; s = s->next) alpha_stmt(a, s);
+    a->count = mark;
+}
+
+static void alpha_coroutine(Escaper *es, CoroDecl *coro) {
+    Alpha a = { .es = es };
+    for (Param *p = coro->params; p; p = p->next) alpha_bind(&a, &p->name);
+    alpha_block(&a, &coro->body);
+    free(a.bindings);
+    free(a.seen);
+}
+
 ForgeCNames forge_escape_c_names(Program *prog) {
     Escaper es = { .prog = prog };
     /* Bodies first: call/ident rewriting consults the original decl names. */
@@ -283,6 +418,9 @@ ForgeCNames forge_escape_c_names(Program *prog) {
         escape_expr(&es, prog->consts[i].value);
     }
     /* Declaration names last, once every use has been matched. */
+    for (size_t i = 0; i < prog->process_count; i++)
+        for (size_t j = 0; j < prog->processes[i].coro_count; j++)
+            alpha_coroutine(&es, &prog->processes[i].coros[j]);
     for (size_t i = 0; i < prog->struct_count; i++) escape(&es, &prog->structs[i].name);
     for (size_t i = 0; i < prog->fn_count; i++)
         if (!prog->functions[i].is_extern) escape(&es, &prog->functions[i].name);

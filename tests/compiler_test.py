@@ -230,6 +230,26 @@ native main {
                          '0.000001\n1e-7\n-2.5e-10\n1.5\n0.3333333333333333\n0\n32.5s\n'
                          '1.0000000000000002e+301\nInfinity\n-Infinity\n')
 
+    def test_coroutine_for_match_and_shadowing_survive_suspension(self):
+        source = '''process main {
+    coroutine w(n:int) {
+        let q:int = 1;
+        for (let i:int = 0; i < n; i = i + 1) { yield; println(i); }
+        for (let i:int = 10; i < 13; i = i + 1) { if (i == 11) { continue; } println(i); }
+        { let q:int = 7; yield; println(q); }
+        println(q);
+        let k:int = 0;
+        while (k < 4) {
+            k = k + 1;
+            match k { 2 => { yield; println(20); } 3 => { break; } _ => { println(k); } }
+        }
+        if (n) { let z:int = 5; println(z); } else { let z:string = "zero"; println(z); }
+        println(99);
+    }
+    spawn w(2);
+}'''
+        self.run_program(source, '0\n1\n10\n12\n7\n1\n1\n20\n5\n99\n')
+
     def assert_user_name_escaped(self, name, generated):
         # A user binding spelled like a generated temporary is escaped before
         # C emission, so the temporary keeps its name and cannot collide.

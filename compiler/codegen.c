@@ -212,6 +212,20 @@ static void emit_fn_c_symbol(Codegen *cg, ForgeStr name, FnDecl *fn) {
 
 static void emit_expr(Codegen *cg, Expr *e);
 
+/* `if ((a == b))` makes clang warn about the user's (generated) code. A
+ * comparison or logical condition needs no outer parentheses of its own. */
+static void emit_condition(Codegen *cg, Expr *e) {
+    static const char *const ops[] = { [BIN_EQ] = "==", [BIN_NE] = "!=", [BIN_LT] = "<",
+        [BIN_LE] = "<=", [BIN_GT] = ">", [BIN_GE] = ">=", [BIN_AND] = "&&", [BIN_OR] = "||" };
+    if (e && e->kind == EXPR_BINARY && e->as.binary.op >= BIN_EQ) {
+        emit_expr(cg, e->as.binary.left);
+        fprintf(cg->out, " %s ", ops[e->as.binary.op]);
+        emit_expr(cg, e->as.binary.right);
+    } else {
+        emit_expr(cg, e);
+    }
+}
+
 static int emit_thread_call(Codegen *cg, ForgeStr name, Expr **args, size_t arg_count) {
     if (forge_str_eq(name, forge_str("thread_spawn")) && arg_count == 2) {
         Expr *fn_expr = args[0];
@@ -789,9 +803,18 @@ static bool stmt_has_yield(Stmt *s) {
         for (Stmt *b = s->as.while_stmt.body->first; b; b = b->next)
             if (stmt_has_yield(b)) return true;
         return false;
+    case STMT_FOR:
+        for (Stmt *b = s->as.for_stmt.body->first; b; b = b->next)
+            if (stmt_has_yield(b)) return true;
+        return false;
     case STMT_BLOCK:
         for (Stmt *b = s->as.block->first; b; b = b->next)
             if (stmt_has_yield(b)) return true;
+        return false;
+    case STMT_MATCH:
+        for (MatchArm *a = s->as.match_stmt.arms; a; a = a->next)
+            for (Stmt *b = a->body->first; b; b = b->next)
+                if (stmt_has_yield(b)) return true;
         return false;
     default:
         return false;
@@ -912,6 +935,24 @@ static void emit_coro_state_struct(Codegen *cg, CoroDecl *coro) {
     fprintf(cg->out, "} %.*s_state_t;\n\n", (int)coro->name.len, coro->name.data);
 }
 
+/* A for-loop init/step inside a coroutine: let/assign target the state struct,
+ * so they are plain assignment expressions. */
+static void emit_coro_simple(Codegen *cg, Stmt *s) {
+    if (!s) return;
+    if (s->kind == STMT_LET || s->kind == STMT_ASSIGN) {
+        ForgeStr name = s->kind == STMT_LET ? s->as.let.name : s->as.assign.name;
+        Expr *value = s->kind == STMT_LET ? s->as.let.init : s->as.assign.value;
+        if (cg->state_prefix) fputs(cg->state_prefix, cg->out);
+        fprintf(cg->out, "%.*s = ", (int)name.len, name.data);
+        if (value) emit_expr(cg, value);
+        else fputs("0", cg->out);
+    } else if (s->kind == STMT_EXPR) {
+        emit_expr(cg, s->as.expr);
+    } else {
+        forge_die("unsupported for-loop clause in coroutine");
+    }
+}
+
 static void emit_coro_body(Codegen *cg, CoroDecl *coro, const char *state_var, int *step) {
     Stmt *s = coro->body.first;
     cg_enter(cg);
@@ -980,8 +1021,9 @@ static void emit_coro_body(Codegen *cg, CoroDecl *coro, const char *state_var, i
             cg_line(cg, "return FR_CORO_DONE;");
             break;
         case STMT_IF:
-            cg_line(cg, "if (");
-            emit_expr(cg, s->as.if_stmt.cond);
+            cg_indent(cg);
+            fputs("if (", cg->out);
+            emit_condition(cg, s->as.if_stmt.cond);
             fputs(") {\n", cg->out);
             cg->indent++;
             emit_coro_body(cg, &(CoroDecl){ .body = *s->as.if_stmt.then_br }, state_var, step);
@@ -999,8 +1041,9 @@ static void emit_coro_body(Codegen *cg, CoroDecl *coro, const char *state_var, i
             }
             break;
         case STMT_WHILE:
-            cg_line(cg, "while (");
-            emit_expr(cg, s->as.while_stmt.cond);
+            cg_indent(cg);
+            fputs("while (", cg->out);
+            emit_condition(cg, s->as.while_stmt.cond);
             fputs(") {\n", cg->out);
             cg->indent++;
             emit_coro_body(cg, &(CoroDecl){ .body = *s->as.while_stmt.body }, state_var, step);
@@ -1059,6 +1102,57 @@ static void emit_coro_body(Codegen *cg, CoroDecl *coro, const char *state_var, i
             emit_coro_body(cg, &(CoroDecl){ .body = *s->as.block }, state_var, step);
             cg->indent--;
             break;
+        case STMT_FOR:
+            /* A C for keeps `continue` running the step, and resume labels
+             * inside its body re-enter the loop like those of a while. */
+            if (s->as.for_stmt.init) {
+                cg_indent(cg);
+                emit_coro_simple(cg, s->as.for_stmt.init);
+                fputs(";\n", cg->out);
+            }
+            cg_indent(cg);
+            fputs("for (; ", cg->out);
+            if (s->as.for_stmt.cond) emit_condition(cg, s->as.for_stmt.cond);
+            fputs("; ", cg->out);
+            emit_coro_simple(cg, s->as.for_stmt.step);
+            fputs(") {\n", cg->out);
+            cg->indent++;
+            emit_coro_body(cg, &(CoroDecl){ .body = *s->as.for_stmt.body }, state_var, step);
+            cg->indent--;
+            cg_line(cg, "}");
+            break;
+        case STMT_MATCH: {
+            /* An if-chain, not a C switch: resume case labels inside an arm
+             * must stay bound to the coroutine's step switch. The scrutinee is
+             * read once on entry; a resumed arm never re-tests it. */
+            int match_id = ++(*step);
+            cg_line(cg, "case %d:;", match_id);
+            cg_line(cg, "{");
+            cg->indent++;
+            cg_indent(cg);
+            fprintf(cg->out, "int64_t __forge_match_%d = ", match_id);
+            emit_expr(cg, s->as.match_stmt.scrutinee);
+            fputs(";\n", cg->out);
+            cg_line(cg, "(void)__forge_match_%d;", match_id);
+            bool first = true;
+            for (MatchArm *arm = s->as.match_stmt.arms; arm; arm = arm->next) {
+                if (arm->wildcard && arm->next)
+                    forge_die("match arm '_' must be last; arms after it are unreachable");
+                cg_indent(cg);
+                if (arm->wildcard) fputs(first ? "if (1)" : "else", cg->out);
+                else fprintf(cg->out, "%s (__forge_match_%d == %lld)", first ? "if" : "else if",
+                             match_id, (long long)arm->int_pat);
+                fputs(" {\n", cg->out);
+                cg->indent++;
+                emit_coro_body(cg, &(CoroDecl){ .body = *arm->body }, state_var, step);
+                cg->indent--;
+                cg_line(cg, "}");
+                first = false;
+            }
+            cg->indent--;
+            cg_line(cg, "}");
+            break;
+        }
         default:
             break;
         }
@@ -1146,7 +1240,7 @@ static void emit_if_stmt(Codegen *cg, Stmt *s, const char *proc_var, bool in_cor
     cg_enter(cg);
     cg_indent(cg);
     fputs("if (", cg->out);
-    emit_expr(cg, s->as.if_stmt.cond);
+    emit_condition(cg, s->as.if_stmt.cond);
     fputs(") {\n", cg->out);
     cg->indent++;
     emit_block_stmts(cg, s->as.if_stmt.then_br->first, proc_var, in_coro);
