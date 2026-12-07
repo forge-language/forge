@@ -190,6 +190,71 @@ native main {let view:int=str_view("ABC");println(weighted(view));return 0;}'''
         self.assertIn('fr_str_view_at(view,i)', generated_c.read_text())
         self.assertNotIn('fr_detail_str_view_at_unchecked(view,i)', generated_c.read_text())
 
+    def test_c_reserved_identifiers_are_escaped_for_native_output(self):
+        source = '''struct int64_t { double:int; x:int; }
+const NULL = 5;
+fn div(a:int,b:int):int { return a / b; }
+fn abs(x:int):int { if (x < 0) { return -x; } return x; }
+fn fgu_div(char:int):int { let register:int = char + 1; return register; }
+fn total(p:int64_t):int { return p.double + p.x; }
+native main {
+    let linux:int = div(9, 2);
+    let errno:int = abs(-3);
+    let stdout:int = fgu_div(40);
+    let __forge_tmp:int = 2;
+    let main:int = 7;
+    println(linux); println(errno); println(stdout); println(NULL); println(__forge_tmp); println(main);
+    return 0;
+}'''
+        self.run_program(source, '4\n3\n41\n5\n2\n7\n')
+        generated = self.view_append_c(source)
+        self.assertIn('static int64_t fgu_div(int64_t a, int64_t b)', generated)
+        self.assertIn('static int64_t fgu_fgu_div(int64_t fgu_char)', generated)
+        self.assertIn('fgu_int64_t', generated)
+        for name in ['linux', 'errno', 'stdout', 'main', '__forge_tmp']:
+            self.assertIn('fgu_' + name, generated)
+
+    def test_native_float_printing_matches_javascript_number_format(self):
+        source = '''fn half(x:float):float { return x / 2.0; }
+native main {
+    let f:float = 1; let g:float = 1.5;
+    println(f + 0.5); println(g * 2.0); println(7 / 2.0); println(0.1 + 0.2);
+    println(1000000000000000000000.0); println(100000000000000000000.0);
+    println(0.000001); println(0.0000001); println(-0.00000000025); println(half(3.0));
+    println(1.0 / 3.0); println(-0.0); println(3, 2.5, "s");
+    let big:float = 10.0; let i:int = 0; while (i < 300) { big = big * 10.0; i = i + 1; }
+    println(big); println(big * big); println(0.0 - big * big);
+    return 0;
+}'''
+        self.run_program(source, '1.5\n3\n3.5\n0.30000000000000004\n1e+21\n100000000000000000000\n'
+                         '0.000001\n1e-7\n-2.5e-10\n1.5\n0.3333333333333333\n0\n32.5s\n'
+                         '1.0000000000000002e+301\nInfinity\n-Infinity\n')
+
+    def test_coroutine_for_match_and_shadowing_survive_suspension(self):
+        source = '''process main {
+    coroutine w(n:int) {
+        let q:int = 1;
+        for (let i:int = 0; i < n; i = i + 1) { yield; println(i); }
+        for (let i:int = 10; i < 13; i = i + 1) { if (i == 11) { continue; } println(i); }
+        { let q:int = 7; yield; println(q); }
+        println(q);
+        let k:int = 0;
+        while (k < 4) {
+            k = k + 1;
+            match k { 2 => { yield; println(20); } 3 => { break; } _ => { println(k); } }
+        }
+        if (n) { let z:int = 5; println(z); } else { let z:string = "zero"; println(z); }
+        println(99);
+    }
+    spawn w(2);
+}'''
+        self.run_program(source, '0\n1\n10\n12\n7\n1\n1\n20\n5\n99\n')
+
+    def assert_user_name_escaped(self, name, generated):
+        # A user binding spelled like a generated temporary is escaped before
+        # C emission, so the temporary keeps its name and cannot collide.
+        self.assertIn('fgu_' + name, generated)
+
     def run_program(self, source, expected):
         binary = self.compile_program(source)
         result = subprocess.run([str(binary)], text=True, capture_output=True, timeout=10)
@@ -211,6 +276,9 @@ native main {let view:int=str_view("ABC");println(weighted(view));return 0;}'''
             ('native main { if (0) { missing_function(); } }', 'unknown function'),
             ('native main { let x: int = missing_function() * 0; }', 'unknown function'),
             ('native main { break; }', 'outside loop'),
+            ('native main { let x: int = 1; let x: int = 2; }', 'duplicate binding'),
+            ('fn f(a: int): int { let a: int = 2; return a; } native main { return 0; }', 'duplicate binding'),
+            ('fn f(a: int, a: int): int { return a; } native main { return 0; }', 'duplicate binding'),
             ('native main { yield; }', 'coroutine context'),
             ('process main { coroutine worker(n: int) {} spawn worker(); }', 'argument count'),
             ('native main { let x: int = x; }', 'unknown value'),
@@ -519,7 +587,7 @@ native main {println(make(3,0));return 0;}'''
             with self.subTest(label=label):
                 self.assertNotIn('__forge_reserved_builder_', self.view_append_c(candidate))
         collision = source.replace('let b:int=', 'let __forge_reserved_builder_1:int=seed;let b:int=')
-        self.assertNotIn('fr_detail_str_builder *__forge_reserved_builder_1 =', self.view_append_c(collision))
+        self.assert_user_name_escaped('__forge_reserved_builder_1', self.view_append_c(collision))
 
     def test_mersenne_loop_version_rejects_unproven_recurrences(self):
         source = '''fn run(seed:int,n:int):int {
@@ -542,7 +610,7 @@ native main {println(run(1,3));return 0;}'''
             with self.subTest(label=label):
                 self.assertNotIn('__forge_mersenne_product_', self.view_append_c(candidate))
         collision=source.replace('let v:int=', 'let __forge_mersenne_product_1:int=seed;let v:int=')
-        self.assertNotIn('uint64_t __forge_mersenne_product_1 =', self.view_append_c(collision))
+        self.assert_user_name_escaped('__forge_mersenne_product_1', self.view_append_c(collision))
         # The original loop predicate is evaluated before the recurrence guard.
         empty = source.replace('run(1,3)', 'run(0,0)')
         generated = self.view_append_c(empty)
@@ -580,17 +648,18 @@ native main {println(compute_residue(7,31,1000003));return 0;}'''
                 self.assertNotIn('__forge_pow_', self.view_append_c(candidate))
         collision=source.replace('base:int,','__forge_pow_divisor_1:int,base:int,').replace(
             'compute_residue(7,31,1000003)', 'compute_residue(0,7,31,1000003)')
-        self.assertNotIn('uint64_t __forge_pow_divisor_1 =', self.view_append_c(collision))
+        self.assert_user_name_escaped('__forge_pow_divisor_1', self.view_append_c(collision))
         self.run_program(collision, str(pow(7,31,1000003))+'\n')
         live_collision=source.replace('base','__forge_pow_divisor_1')
-        self.assertNotIn('uint64_t __forge_pow_divisor_1 =', self.view_append_c(live_collision))
+        self.assert_user_name_escaped('__forge_pow_divisor_1', self.view_append_c(live_collision))
         self.run_program(live_collision, str(pow(7,31,1000003))+'\n')
         mask_collision=source.replace('base','__forge_pow_mask_1').replace('1000003','4194304')
-        self.assertNotIn('uint64_t __forge_pow_mask_1 =', self.view_append_c(mask_collision))
+        self.assert_user_name_escaped('__forge_pow_mask_1', self.view_append_c(mask_collision))
         self.run_program(mask_collision, str(pow(7,31,4194304))+'\n')
         crowded=source.replace('base:int,',','.join(f'__forge_pow_divisor_{i}:int' for i in range(1,65))+',base:int,').replace(
             'compute_residue(7,31,1000003)', 'compute_residue('+','.join(['0']*64)+',7,31,1000003)')
-        self.assertNotIn('uint64_t __forge_pow_divisor_', self.view_append_c(crowded))
+        self.assert_user_name_escaped('__forge_pow_divisor_64', self.view_append_c(crowded))
+        self.run_program(crowded, str(pow(7,31,1000003))+'\n')
         self.run_program(crowded, str(pow(7,31,1000003))+'\n')
 
     def test_modular_power_in_suspended_coroutine_keeps_checked_body(self):
@@ -630,11 +699,11 @@ native main {println(rotate_checksum(str_view("ABC"),0));return 0;}'''
                 self.assertNotIn('__forge_periodic_', self.view_append_c(candidate))
         collision=source.replace('view:int,', '__forge_periodic_view_1:int,view:int,').replace(
             'rotate_checksum(str_view("ABC"),0)', 'rotate_checksum(0,str_view("ABC"),0)')
-        self.assertNotIn('fr_detail_str_view *__forge_periodic_view_1 =', self.view_append_c(collision))
+        self.assert_user_name_escaped('__forge_periodic_view_1', self.view_append_c(collision))
         crowded=source.replace('view:int,', ','.join(
             f'__forge_periodic_view_{i}:int' for i in range(1,65))+',view:int,').replace(
             'rotate_checksum(str_view("ABC"),0)', 'rotate_checksum('+','.join(['0']*64)+',str_view("ABC"),0)')
-        self.assertNotIn('const fr_detail_str_view *__forge_periodic_', self.view_append_c(crowded))
+        self.assert_user_name_escaped('__forge_periodic_view_64', self.view_append_c(crowded))
         self.run_program(crowded, '398\n')
 
     def test_private_view_append_loop_lowering(self):
@@ -666,7 +735,7 @@ native main {
             let i:int=0;while(i<__forge_view_builder_1){
                 view=str_view_append_byte(view,65);i=i+1;}
             println(str_view_sub(view,0,3));return 0;}'''
-        self.assertNotIn('int64_t __forge_view_builder_1 = 0;', self.view_append_c(collision))
+        self.assert_user_name_escaped('__forge_view_builder_1', self.view_append_c(collision))
         self.run_program(collision, 'AAA\n')
 
     def test_private_view_append_rejects_unproven_construction(self):

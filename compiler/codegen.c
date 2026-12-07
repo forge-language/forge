@@ -212,6 +212,20 @@ static void emit_fn_c_symbol(Codegen *cg, ForgeStr name, FnDecl *fn) {
 
 static void emit_expr(Codegen *cg, Expr *e);
 
+/* `if ((a == b))` makes clang warn about the user's (generated) code. A
+ * comparison or logical condition needs no outer parentheses of its own. */
+static void emit_condition(Codegen *cg, Expr *e) {
+    static const char *const ops[] = { [BIN_EQ] = "==", [BIN_NE] = "!=", [BIN_LT] = "<",
+        [BIN_LE] = "<=", [BIN_GT] = ">", [BIN_GE] = ">=", [BIN_AND] = "&&", [BIN_OR] = "||" };
+    if (e && e->kind == EXPR_BINARY && e->as.binary.op >= BIN_EQ) {
+        emit_expr(cg, e->as.binary.left);
+        fprintf(cg->out, " %s ", ops[e->as.binary.op]);
+        emit_expr(cg, e->as.binary.right);
+    } else {
+        emit_expr(cg, e);
+    }
+}
+
 static int emit_thread_call(Codegen *cg, ForgeStr name, Expr **args, size_t arg_count) {
     if (forge_str_eq(name, forge_str("thread_spawn")) && arg_count == 2) {
         Expr *fn_expr = args[0];
@@ -685,7 +699,11 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
                 if (i > 0) fputs(" ", cg->out);
                 switch (cg_expr_str_kind(cg, arg)) {
                 case CG_STR_YES: fputs("fr_print_str(", cg->out); break;
-                case CG_STR_NO: fputs("fr_print_int(", cg->out); break;
+                /* Integers keep the direct printer; anything else (floats,
+                 * mixed arithmetic) lets C's static type select it. */
+                case CG_STR_NO:
+                    fputs(cg_expr_known_int(cg, arg) ? "fr_print_int(" : "FORGE_PRINT_AUTO(", cg->out);
+                    break;
                 /* Declaration not visible here (external library function):
                  * let the C compiler pick the printer from the real type
                  * instead of guessing from the function's name. */
@@ -785,9 +803,18 @@ static bool stmt_has_yield(Stmt *s) {
         for (Stmt *b = s->as.while_stmt.body->first; b; b = b->next)
             if (stmt_has_yield(b)) return true;
         return false;
+    case STMT_FOR:
+        for (Stmt *b = s->as.for_stmt.body->first; b; b = b->next)
+            if (stmt_has_yield(b)) return true;
+        return false;
     case STMT_BLOCK:
         for (Stmt *b = s->as.block->first; b; b = b->next)
             if (stmt_has_yield(b)) return true;
+        return false;
+    case STMT_MATCH:
+        for (MatchArm *a = s->as.match_stmt.arms; a; a = a->next)
+            for (Stmt *b = a->body->first; b; b = b->next)
+                if (stmt_has_yield(b)) return true;
         return false;
     default:
         return false;
@@ -908,6 +935,24 @@ static void emit_coro_state_struct(Codegen *cg, CoroDecl *coro) {
     fprintf(cg->out, "} %.*s_state_t;\n\n", (int)coro->name.len, coro->name.data);
 }
 
+/* A for-loop init/step inside a coroutine: let/assign target the state struct,
+ * so they are plain assignment expressions. */
+static void emit_coro_simple(Codegen *cg, Stmt *s) {
+    if (!s) return;
+    if (s->kind == STMT_LET || s->kind == STMT_ASSIGN) {
+        ForgeStr name = s->kind == STMT_LET ? s->as.let.name : s->as.assign.name;
+        Expr *value = s->kind == STMT_LET ? s->as.let.init : s->as.assign.value;
+        if (cg->state_prefix) fputs(cg->state_prefix, cg->out);
+        fprintf(cg->out, "%.*s = ", (int)name.len, name.data);
+        if (value) emit_expr(cg, value);
+        else fputs("0", cg->out);
+    } else if (s->kind == STMT_EXPR) {
+        emit_expr(cg, s->as.expr);
+    } else {
+        forge_die("unsupported for-loop clause in coroutine");
+    }
+}
+
 static void emit_coro_body(Codegen *cg, CoroDecl *coro, const char *state_var, int *step) {
     Stmt *s = coro->body.first;
     cg_enter(cg);
@@ -976,8 +1021,9 @@ static void emit_coro_body(Codegen *cg, CoroDecl *coro, const char *state_var, i
             cg_line(cg, "return FR_CORO_DONE;");
             break;
         case STMT_IF:
-            cg_line(cg, "if (");
-            emit_expr(cg, s->as.if_stmt.cond);
+            cg_indent(cg);
+            fputs("if (", cg->out);
+            emit_condition(cg, s->as.if_stmt.cond);
             fputs(") {\n", cg->out);
             cg->indent++;
             emit_coro_body(cg, &(CoroDecl){ .body = *s->as.if_stmt.then_br }, state_var, step);
@@ -995,8 +1041,9 @@ static void emit_coro_body(Codegen *cg, CoroDecl *coro, const char *state_var, i
             }
             break;
         case STMT_WHILE:
-            cg_line(cg, "while (");
-            emit_expr(cg, s->as.while_stmt.cond);
+            cg_indent(cg);
+            fputs("while (", cg->out);
+            emit_condition(cg, s->as.while_stmt.cond);
             fputs(") {\n", cg->out);
             cg->indent++;
             emit_coro_body(cg, &(CoroDecl){ .body = *s->as.while_stmt.body }, state_var, step);
@@ -1055,6 +1102,57 @@ static void emit_coro_body(Codegen *cg, CoroDecl *coro, const char *state_var, i
             emit_coro_body(cg, &(CoroDecl){ .body = *s->as.block }, state_var, step);
             cg->indent--;
             break;
+        case STMT_FOR:
+            /* A C for keeps `continue` running the step, and resume labels
+             * inside its body re-enter the loop like those of a while. */
+            if (s->as.for_stmt.init) {
+                cg_indent(cg);
+                emit_coro_simple(cg, s->as.for_stmt.init);
+                fputs(";\n", cg->out);
+            }
+            cg_indent(cg);
+            fputs("for (; ", cg->out);
+            if (s->as.for_stmt.cond) emit_condition(cg, s->as.for_stmt.cond);
+            fputs("; ", cg->out);
+            emit_coro_simple(cg, s->as.for_stmt.step);
+            fputs(") {\n", cg->out);
+            cg->indent++;
+            emit_coro_body(cg, &(CoroDecl){ .body = *s->as.for_stmt.body }, state_var, step);
+            cg->indent--;
+            cg_line(cg, "}");
+            break;
+        case STMT_MATCH: {
+            /* An if-chain, not a C switch: resume case labels inside an arm
+             * must stay bound to the coroutine's step switch. The scrutinee is
+             * read once on entry; a resumed arm never re-tests it. */
+            int match_id = ++(*step);
+            cg_line(cg, "case %d:;", match_id);
+            cg_line(cg, "{");
+            cg->indent++;
+            cg_indent(cg);
+            fprintf(cg->out, "int64_t __forge_match_%d = ", match_id);
+            emit_expr(cg, s->as.match_stmt.scrutinee);
+            fputs(";\n", cg->out);
+            cg_line(cg, "(void)__forge_match_%d;", match_id);
+            bool first = true;
+            for (MatchArm *arm = s->as.match_stmt.arms; arm; arm = arm->next) {
+                if (arm->wildcard && arm->next)
+                    forge_die("match arm '_' must be last; arms after it are unreachable");
+                cg_indent(cg);
+                if (arm->wildcard) fputs(first ? "if (1)" : "else", cg->out);
+                else fprintf(cg->out, "%s (__forge_match_%d == %lld)", first ? "if" : "else if",
+                             match_id, (long long)arm->int_pat);
+                fputs(" {\n", cg->out);
+                cg->indent++;
+                emit_coro_body(cg, &(CoroDecl){ .body = *arm->body }, state_var, step);
+                cg->indent--;
+                cg_line(cg, "}");
+                first = false;
+            }
+            cg->indent--;
+            cg_line(cg, "}");
+            break;
+        }
         default:
             break;
         }
@@ -1142,7 +1240,7 @@ static void emit_if_stmt(Codegen *cg, Stmt *s, const char *proc_var, bool in_cor
     cg_enter(cg);
     cg_indent(cg);
     fputs("if (", cg->out);
-    emit_expr(cg, s->as.if_stmt.cond);
+    emit_condition(cg, s->as.if_stmt.cond);
     fputs(") {\n", cg->out);
     cg->indent++;
     emit_block_stmts(cg, s->as.if_stmt.then_br->first, proc_var, in_coro);
@@ -2787,8 +2885,44 @@ static void emit_enums(Program *prog, FILE *out) {
  * prebuilt library). The C compiler knows their real prototype from the
  * generated header, so let it pick the printer rather than guessing here. */
 static void emit_print_auto_macro(FILE *out) {
+    /* Floats print like JavaScript's Number::toString (ECMA-262 6.1.6.1.20):
+     * the shortest decimal that round-trips, plain notation for exponents in
+     * [-7, 21), otherwise d.ddde+X. This keeps native and JS output equal. */
+    fputs("static void __forge_print_f64(double v) {\n"
+          "    if (v != v) { fputs(\"NaN\", stdout); return; }\n"
+          "    if (v == 0) { fputs(\"0\", stdout); return; }\n"
+          "    if (v - v != 0) { fputs(v < 0 ? \"-Infinity\" : \"Infinity\", stdout); return; }\n"
+          "    char sci[40], digits[24], out[48]; int precision = 1;\n"
+          "    for (; precision < 17; precision++) {\n"
+          "        snprintf(sci, sizeof(sci), \"%.*e\", precision - 1, v);\n"
+          "        if (strtod(sci, NULL) == v) break;\n"
+          "    }\n"
+          "    if (precision == 17) snprintf(sci, sizeof(sci), \"%.16e\", v);\n"
+          "    const char *p = sci; size_t o = 0, k = 0;\n"
+          "    if (*p == '-') out[o++] = *p++;\n"
+          "    for (; *p && *p != 'e'; p++) if (*p != '.') digits[k++] = *p;\n"
+          "    while (k > 1 && digits[k - 1] == '0') k--;\n"
+          "    int n = (int)strtol(p + 1, NULL, 10) + 1;\n"
+          "    if ((int)k <= n && n <= 21) {\n"
+          "        memcpy(out + o, digits, k); o += k;\n"
+          "        for (int z = (int)k; z < n; z++) out[o++] = '0';\n"
+          "    } else if (0 < n && n <= 21) {\n"
+          "        memcpy(out + o, digits, (size_t)n); o += (size_t)n; out[o++] = '.';\n"
+          "        memcpy(out + o, digits + n, k - (size_t)n); o += k - (size_t)n;\n"
+          "    } else if (-6 < n && n <= 0) {\n"
+          "        out[o++] = '0'; out[o++] = '.';\n"
+          "        for (int z = n; z < 0; z++) out[o++] = '0';\n"
+          "        memcpy(out + o, digits, k); o += k;\n"
+          "    } else {\n"
+          "        out[o++] = digits[0];\n"
+          "        if (k > 1) { out[o++] = '.'; memcpy(out + o, digits + 1, k - 1); o += k - 1; }\n"
+          "        o += (size_t)snprintf(out + o, sizeof(out) - o, \"e%c%d\", n - 1 < 0 ? '-' : '+', n - 1 < 0 ? 1 - n : n - 1);\n"
+          "    }\n"
+          "    fwrite(out, 1, o, stdout);\n"
+          "}\n", out);
     fputs("#define FORGE_PRINT_AUTO(x) _Generic((x), \\\n"
           "    char*: fr_print_str, const char*: fr_print_str, \\\n"
+          "    float: __forge_print_f64, double: __forge_print_f64, \\\n"
           "    default: fr_print_int)(x)\n", out);
 }
 
