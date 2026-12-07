@@ -35,3 +35,26 @@ jobs:
           "$RUNNER_TEMP/forge-external/sdk_runtime"
           "$RUNNER_TEMP/forge-external/sdk_std"
           "$RUNNER_TEMP/forge-external/c_greeting"
+  sanitizers:
+    name: Compiler under ASan/UBSan with mutation smoke (Linux)
+    runs-on: ubuntu-latest
+    env:
+      # The compiler exits on the first diagnostic without unwinding owned AST
+      # storage, and decoded string literals live until exit; check memory
+      # errors and undefined behavior, not process-lifetime leaks.
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DFORGE_SANITIZE=ON
+      - run: cmake --build build -j2
+      - run: ctest --test-dir build --output-on-failure
+      - run: cmake --build build --target forge-selfhost-verify -j2
+      - name: Mutation smoke on the sanitized front end
+        run: python3 tests/fuzz_smoke.py --forge build/bin/forge --seed "${{ github.run_number }}" --cases 600
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failures
+          path: fuzz-failure-*.fg
+          if-no-files-found: ignore

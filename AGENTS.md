@@ -77,7 +77,9 @@ Omit the two overrides to reproduce the published revisions in
 local candidates use source overrides. Build outputs form an SDK with
 `bin/`, `include/`, `lib/`; test `--root` means that SDK directory.
 
-Release is the default, LTO is opt-in. The default build includes stage2;
+Release is the default, LTO is opt-in. `-DFORGE_SANITIZE=ON` instruments the
+compiler and its unit tests with ASan/UBSan (run with `ASAN_OPTIONS=detect_leaks=0`);
+CI pairs it with `tests/fuzz_smoke.py`, a seeded mutation run over `examples/`. The default build includes stage2;
 CTest and the explicit self-host fixed-point target are separate checks.
 Python3 and Node are needed for the full UNIX regression set. CI also installs
 the SDK and builds/runs all four `examples/external-project/` consumers.

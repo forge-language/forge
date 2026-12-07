@@ -227,7 +227,20 @@ static Expr *parse_unary(Parser *p) {
     if (lexer_match(p->lx, TOK_KW_MOVE)) {
         e = parse_postfix(p, expr_move(parse_unary(p)));
     } else if (lexer_match(p->lx, TOK_MINUS)) {
-        e = parse_postfix(p, expr_binary(BIN_SUB, expr_int(0), parse_unary(p)));
+        /* Negation, not 0 - x: 0 - 0.0 is +0.0, which loses the sign of a
+         * negated zero. Literals negate directly; other operands lower to
+         * -1 * x, which wraps like 0 - x for int64 and flips the sign of
+         * every float, zero included, in both backends. */
+        Expr *operand = parse_unary(p);
+        if (operand->kind == EXPR_FLOAT) {
+            operand->as.float_val = -operand->as.float_val;
+            e = parse_postfix(p, operand);
+        } else if (operand->kind == EXPR_INT) {
+            operand->as.int_val = operand->as.int_val == INT64_MIN ? INT64_MIN : -operand->as.int_val;
+            e = parse_postfix(p, operand);
+        } else {
+            e = parse_postfix(p, expr_binary(BIN_MUL, expr_int(-1), operand));
+        }
     } else if (lexer_match(p->lx, TOK_BANG)) {
         e = parse_postfix(p, expr_binary(BIN_EQ, parse_unary(p), expr_bool(false)));
     } else {

@@ -732,6 +732,37 @@ if(frlib_arithmetic_count(INT64_MAX-2,INT64_MAX)!=INT64_MAX)return 4;
 if(frlib_arithmetic_count(INT64_MIN,INT64_MIN+2)!=INT64_MIN+2)return 5;return 0;}'''
         self.execute(source, js=False, library_bridge=bridge)
 
+    def test_println_float_matches_javascript_text(self):
+        # Floats used to reach fr_print_int: 2.5 printed 2 and infinities were
+        # converted to int64 (undefined behavior). Both backends print
+        # ECMAScript Number::toString text.
+        source = '''fn half(x: float): float { return x / 2.0; }
+const C = 0.5 + 1.0;
+native main { let f: float = 2.5; let zero: float = 0.0;
+println(f); println(1.0 / 4.0); println(half(3.0), " ", C);
+println(0.1 + 0.2, " ", 1.0 / 3.0, " ", 100.0, " ", 1000000000000000000000.0);
+println(123456789012345680000.0, " ", 0.000001, " ", 0.0000001, " ", 0.0000012);
+println(1.0 / zero, " ", -1.0 / zero, " ", zero / zero, " ", f + 1, " ", 7);
+return 0; }'''
+        self.execute(source, '2.5\n0.25\n1.5 1.5\n'
+                     '0.30000000000000004 0.3333333333333333 100 1e+21\n'
+                     '123456789012345680000 0.000001 1e-7 0.0000012\n'
+                     'Infinity -Infinity NaN 3.5 7\n')
+        # Structs have no literal syntax and no JavaScript lowering; check that
+        # a float field selects the float printer in generated C.
+        self.execute('struct P { x: float; }\nfn show(p: P): int { println(p.x); return 0; }\n'
+                     'native main { return 0; }', js=False, require_c='__forge_print_f64(p.x)')
+
+    def test_unary_minus_preserves_float_zero_sign(self):
+        # -x lowered to 0 - x turned -0.0 into +0.0, so 1.0 / -0.0 was +Infinity.
+        source = f'''native main {{ let z: float = -0.0; let p: float = 0.0; let i: int = 7;
+let m: int = {literal(MIN)};
+println(1.0 / z, " ", 1.0 / -p, " ", 1.0 / -z, " ", -(p * 2.0) == 0.0);
+println(-i, " ", -(i - 10), " ", - -3, " ", -m, " ", -true);
+return 0; }}'''
+        self.execute(source, '-Infinity -Infinity Infinity 1\n-7 3 3 '
+                     f'{MIN} -1\n')
+
 
 if __name__ == '__main__':
     unittest.main()

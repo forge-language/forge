@@ -446,6 +446,57 @@ static bool cg_expr_known_int(Codegen *cg, Expr *e) {
     }
 }
 
+/* Statically visible float type, for choosing println's printer. The semantic
+ * pass does not record inferred types on the AST, so resolve declarations the
+ * same way cg_expr_str_kind does. False means "not known to be float". */
+static bool cg_static_type(Codegen *cg, Expr *e, ForgeType *out, unsigned depth) {
+    if (!e || depth > 64) return false;
+    switch (e->kind) {
+    case EXPR_MOVE:
+        return cg_static_type(cg, e->as.move_expr, out, depth + 1);
+    case EXPR_IDENT: {
+        if (cg_is_local(cg, e->as.ident)) { *out = cg_lookup_local(cg, e->as.ident); return true; }
+        ConstDecl *c = cg_find_const(cg, e->as.ident);
+        return c && cg_static_type(cg, c->value, out, depth + 1);
+    }
+    case EXPR_BINARY: {
+        if (e->as.binary.op >= BIN_EQ) { *out = forge_type_bool(); return true; }
+        ForgeType a, b;
+        bool ka = cg_static_type(cg, e->as.binary.left, &a, depth + 1);
+        bool kb = cg_static_type(cg, e->as.binary.right, &b, depth + 1);
+        if ((ka && a.kind == TY_FLOAT) || (kb && b.kind == TY_FLOAT)) { *out = forge_type_float(); return true; }
+        if (ka && kb) { *out = forge_type_int(); return true; }
+        return false;
+    }
+    case EXPR_CALL: {
+        if (forge_std_c_name(e->as.call.name, cg->imports, cg->import_count)) return false;
+        FnDecl *fn = cg_resolve_fn_ref(cg, e->as.call.name);
+        if (fn) *out = fn->ret_type;
+        return fn != NULL;
+    }
+    case EXPR_QUAL_CALL: {
+        FnDecl *fn = cg_resolve_qual_fn(cg, e->as.qual_call.module, e->as.qual_call.name);
+        if (fn) *out = fn->ret_type;
+        return fn != NULL;
+    }
+    case EXPR_FIELD: {
+        ForgeType base;
+        if (!cg_static_type(cg, e->as.field.base, &base, depth + 1) || base.kind != TY_STRUCT) return false;
+        for (size_t i = 0; i < cg->prog->struct_count; i++) {
+            if (!forge_str_eq(cg->prog->structs[i].name, base.struct_name)) continue;
+            for (Field *f = cg->prog->structs[i].fields; f; f = f->next)
+                if (forge_str_eq(f->name, e->as.field.field)) { *out = f->type; return true; }
+        }
+        return false;
+    }
+    case EXPR_INT: case EXPR_FLOAT: case EXPR_BOOL: case EXPR_STRING:
+    case EXPR_RECV: case EXPR_INDEX:
+        *out = e->type;
+        return true;
+    }
+    return false;
+}
+
 static int cg_expr_is_string(Codegen *cg, Expr *e) {
     return cg_expr_str_kind(cg, e) == CG_STR_YES;
 }
@@ -685,7 +736,14 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
                 if (i > 0) fputs(" ", cg->out);
                 switch (cg_expr_str_kind(cg, arg)) {
                 case CG_STR_YES: fputs("fr_print_str(", cg->out); break;
-                case CG_STR_NO: fputs("fr_print_int(", cg->out); break;
+                case CG_STR_NO: {
+                    /* A statically unknown operand (an external library
+                     * call inside arithmetic, say) defers to the C type. */
+                    ForgeType known;
+                    if (!cg_static_type(cg, arg, &known, 0)) fputs("FORGE_PRINT_AUTO(", cg->out);
+                    else fputs(known.kind == TY_FLOAT ? "__forge_print_f64(" : "fr_print_int(", cg->out);
+                    break;
+                }
                 /* Declaration not visible here (external library function):
                  * let the C compiler pick the printer from the real type
                  * instead of guessing from the function's name. */
@@ -1683,6 +1741,10 @@ static bool cg_int_range(const Expr *e, CgIntRange *range) {
     if (e->as.binary.op == BIN_SUB)
         return cg_range_sub(a.low, b.high, &range->low) &&
                cg_range_sub(a.high, b.low, &range->high);
+    /* The parser lowers -x to -1 * x; give it the range 0 - x had. */
+    if (e->as.binary.op == BIN_MUL && a.low == -1 && a.high == -1)
+        return cg_range_sub(0, b.high, &range->low) &&
+               cg_range_sub(0, b.low, &range->high);
     return false;
 }
 
@@ -2789,7 +2851,37 @@ static void emit_enums(Program *prog, FILE *out) {
 static void emit_print_auto_macro(FILE *out) {
     fputs("#define FORGE_PRINT_AUTO(x) _Generic((x), \\\n"
           "    char*: fr_print_str, const char*: fr_print_str, \\\n"
+          "    double: __forge_print_f64, float: __forge_print_f64, \\\n"
           "    default: fr_print_int)(x)\n", out);
+}
+
+/* println(float) text matches the JavaScript backend's String(number): the
+ * shortest digits that round-trip, in ECMAScript Number::toString layout. */
+static void emit_float_print_helper(FILE *out) {
+    fputs("static inline void __forge_print_f64(double v) {\n"
+          "    char buf[40], digits[24]; int exp10 = 0, k = 0;\n"
+          "    if (v != v) { fputs(\"NaN\", stdout); return; }\n"
+          "    if (v == 0) { fputs(\"0\", stdout); return; }\n"
+          "    if (v < 0) { fputc('-', stdout); v = -v; }\n"
+          "    if (v > 1.7976931348623157e308) { fputs(\"Infinity\", stdout); return; }\n"
+          "    for (int p = 0; p < 17; p++) {\n"
+          "        snprintf(buf, sizeof(buf), \"%.*e\", p, v);\n"
+          "        if (strtod(buf, NULL) == v) break;\n"
+          "    }\n"
+          "    for (const char *s = buf; *s && *s != 'e'; s++) if (*s != '.') digits[k++] = *s;\n"
+          "    while (k > 1 && digits[k - 1] == '0') k--;\n"
+          "    digits[k] = '\\0';\n"
+          "    exp10 = atoi(strchr(buf, 'e') + 1);\n"
+          "    int n = exp10 + 1;\n"
+          "    if (k <= n && n <= 21) { fputs(digits, stdout); for (int i = k; i < n; i++) fputc('0', stdout); }\n"
+          "    else if (0 < n && n <= 21) printf(\"%.*s.%s\", n, digits, digits + n);\n"
+          "    else if (-6 < n && n <= 0) { fputs(\"0.\", stdout); for (int i = n; i < 0; i++) fputc('0', stdout); fputs(digits, stdout); }\n"
+          "    else {\n"
+          "        fputc(digits[0], stdout);\n"
+          "        if (k > 1) printf(\".%s\", digits + 1);\n"
+          "        printf(\"e%c%d\", n - 1 < 0 ? '-' : '+', n - 1 < 0 ? 1 - n : n - 1);\n"
+          "    }\n"
+          "}\n", out);
 }
 
 static NativeDecl *find_native(Program *prog, ForgeStr name) {
@@ -2983,6 +3075,7 @@ void codegen_emit_library(Program *prog, FILE *out_c, FILE *out_h, const char *r
         else fprintf(out_c, "#include \"%.*s.h\"\n", (int)lib->imports[i].len, lib->imports[i].data);
     }
     emit_print_auto_macro(out_c);
+    emit_float_print_helper(out_c);
     fputs("\n", out_c);
 
     Codegen cg = { .out = out_c, .prog = prog,
@@ -3025,6 +3118,7 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
     fputs("#include \"forge/event.h\"\n", out);
     emit_import_headers(prog, out);
     emit_print_auto_macro(out);
+    emit_float_print_helper(out);
     fputs("\n", out);
 
     emit_consts(prog, out);
