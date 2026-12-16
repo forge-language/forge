@@ -1,0 +1,4 @@
+native main {
+    if (false) { println(1); } else { println(2); }
+    return 0;
+}
