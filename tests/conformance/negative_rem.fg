@@ -1,0 +1,4 @@
+native main {
+    println((0 - 7) % 3);
+    return 0;
+}
