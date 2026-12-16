@@ -1,0 +1,5 @@
+import strings;
+native main {
+    println(str_len("é"));
+    return 0;
+}
