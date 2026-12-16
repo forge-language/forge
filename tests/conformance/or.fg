@@ -1,0 +1,4 @@
+native main {
+    if (1 == 2 || 4 != 5) { println(4); }
+    return 0;
+}
