@@ -1,0 +1,5 @@
+fn f(): int { return 1; }
+native main {
+    let x: int = f; println(x + 1);
+    return 0;
+}
