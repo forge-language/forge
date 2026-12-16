@@ -1,0 +1,4 @@
+native main {
+    println(missing);
+    return 0;
+}
