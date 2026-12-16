@@ -1,0 +1,4 @@
+native main {
+    if (3 > 2 && 1 < 2) { println(3); }
+    return 0;
+}
