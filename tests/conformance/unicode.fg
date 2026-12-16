@@ -1,0 +1,4 @@
+native main {
+    println("Forge 성공");
+    return 0;
+}
