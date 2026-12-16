@@ -1,0 +1,4 @@
+native main {
+    let a: int = 8; a *= 0; println(a);
+    return 0;
+}
