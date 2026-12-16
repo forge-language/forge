@@ -1,0 +1,4 @@
+native main {
+    let s: string = "ok"; println(s);
+    return 0;
+}
