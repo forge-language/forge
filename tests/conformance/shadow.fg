@@ -1,0 +1,5 @@
+const LIMIT = 10;
+native main {
+    let LIMIT: int = 3; println(LIMIT);
+    return 0;
+}
