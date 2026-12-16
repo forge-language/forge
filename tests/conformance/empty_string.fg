@@ -1,0 +1,4 @@
+native main {
+    println("");
+    return 0;
+}
