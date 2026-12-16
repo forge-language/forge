@@ -1,0 +1,4 @@
+targets: native js fg
+exit: 0
+stdout:
+11
