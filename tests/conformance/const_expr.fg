@@ -1,0 +1,5 @@
+const N = 3 * 4;
+native main {
+    println(N);
+    return 0;
+}
