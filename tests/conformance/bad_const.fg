@@ -1,0 +1,5 @@
+const X = missing;
+native main {
+    // Invalid declaration above.
+    return 0;
+}
