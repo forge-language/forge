@@ -1,0 +1,10 @@
+process main {
+    coroutine worker() {
+        println(1);
+        yield;
+        println(2);
+        yield;
+        println(3);
+    }
+    spawn worker();
+}

@@ -1,0 +1,6 @@
+targets: native
+exit: 0
+stdout:
+1
+2
+3
