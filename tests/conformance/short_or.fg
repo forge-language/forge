@@ -1,0 +1,5 @@
+fn tick(): int { println(5); return 1; }
+native main {
+    println(true || tick());
+    return 0;
+}
