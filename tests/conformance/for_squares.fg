@@ -1,0 +1,4 @@
+native main {
+    let s: int = 0; for (let i: int = 0; i < 4; i = i + 1) { s = s + i * i; } println(s);
+    return 0;
+}
