@@ -1,0 +1,4 @@
+native main {
+    match 5 { 0 => println(0); _ => println(7); }
+    return 0;
+}
