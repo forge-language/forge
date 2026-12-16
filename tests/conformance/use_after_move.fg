@@ -1,0 +1,4 @@
+native main {
+    own let payload: string = "literal"; send 0, Drop, move payload; println(payload);
+    return 0;
+}
