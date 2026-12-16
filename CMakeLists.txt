@@ -181,6 +181,10 @@ if(BUILD_TESTING)
             add_test(NAME javascript_regressions COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/js_test.py" "$<TARGET_FILE:forge>")
             if(UNIX)
+                add_test(NAME three_way_conformance COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance_test.py"
+                    --forge "$<TARGET_FILE:forge>" --fg "${FORGE_STAGE2_BIN}" --root "${FORGE_ROOT_DIR}"
+                    --lib-dir "${FORGE_LIB_DIR}" --cc "${CMAKE_C_COMPILER}" --node "${FORGE_NODE}")
                 add_test(NAME scalar_conformance_regressions COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/scalar_conformance_test.py"
                     --forge "$<TARGET_FILE:forge>" --root "${FORGE_ROOT_DIR}"
