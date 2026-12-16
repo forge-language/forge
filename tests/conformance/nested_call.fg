@@ -1,0 +1,5 @@
+fn twice(x: int): int { return x + x; }
+native main {
+    println(twice(twice(3)));
+    return 0;
+}
