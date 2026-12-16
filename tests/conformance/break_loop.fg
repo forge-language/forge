@@ -1,0 +1,4 @@
+native main {
+    while (true) { println(9); break; }
+    return 0;
+}
