@@ -1,0 +1,5 @@
+fn choose(flag: int): int { if (flag) { return 7; } }
+native main {
+    // Invalid declaration above.
+    return 0;
+}
