@@ -1,0 +1,5 @@
+fn identity(s: string): string { return s; }
+native main {
+    println(identity("abc"));
+    return 0;
+}
