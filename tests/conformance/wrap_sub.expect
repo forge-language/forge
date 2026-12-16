@@ -1,0 +1,6 @@
+targets: native js
+exit: 0
+skip: fg
+skip-reason: Raw C arithmetic lacks stage0 wrapping and division guards (docs/integer-arithmetic.md).
+stdout:
+9223372036854775807
