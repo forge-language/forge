@@ -46,8 +46,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        include:
+          - os: macos-latest
+            shell: bash
+          - os: windows-latest
+            shell: msys2 {0}
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v4
       - uses: msys2/setup-msys2@v2
@@ -58,7 +65,6 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-python git
       - name: Build native SDK and run driver regressions
-        shell: ${{ runner.os == 'Windows' && 'msys2 {0}' || 'bash' }}
         run: |
           cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DFORGE_ENABLE_GPU=OFF -DFORGE_ENABLE_TLS=OFF
           cmake --build build -j2
