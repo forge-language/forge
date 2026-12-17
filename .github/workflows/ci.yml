@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, Helloworld0822/forge-root-causes-ci]
   pull_request:
     branches: [main]
 concurrency:
@@ -21,11 +21,26 @@ jobs:
       - name: Verify installed external consumers
         run: |
           cmake --install build --prefix "$RUNNER_TEMP/forge-sdk"
-          cmake -S examples/external-project -B "$RUNNER_TEMP/forge-external" -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/forge-sdk"
+          cp -R examples/external-project "$RUNNER_TEMP/forge-external-src"
+          cmake -S "$RUNNER_TEMP/forge-external-src" -B "$RUNNER_TEMP/forge-external" -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/forge-sdk"
           cmake --build "$RUNNER_TEMP/forge-external" -j2
           "$RUNNER_TEMP/forge-external/bin/hello"
           "$RUNNER_TEMP/forge-external/sdk_runtime"
           "$RUNNER_TEMP/forge-external/sdk_std"
+          sed -i 's/Hello from an external project, /Updated, /' "$RUNNER_TEMP/forge-external-src/libs/greeting_ext/greeting_ext.fg"
+          cmake --build "$RUNNER_TEMP/forge-external" -j2
+          test "$("$RUNNER_TEMP/forge-external/bin/hello")" = 'Updated, Forge'
+  sanitize:
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: ["address,undefined", thread]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DFORGE_SANITIZE=${{ matrix.sanitizer }}
+      - run: cmake --build build -j2
+      - run: ctest --test-dir build --output-on-failure
   native-sdk:
     name: Native SDK (${{ matrix.os }})
     strategy:
