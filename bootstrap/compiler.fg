@@ -1137,6 +1137,10 @@ fn validate_bytes(src_view: int): int {
                     return source_error("self-hosted bindings require an explicit type and initializer");
                 }
             }
+            if ((length == 3 && starts_at(src_view, i, "own")) || (length == 4 && starts_at(src_view, i, "move")) ||
+                (length == 6 && starts_at(src_view, i, "borrow"))) {
+                return source_error(str_concat("ownership syntax unsupported in forge-fg: ", str_view_sub(src_view, i, length)));
+            }
             if (unsupported_token(src_view, i, length)) {
                 return source_error(str_concat("unsupported self-hosted token: ", str_view_sub(src_view, i, length)));
             }

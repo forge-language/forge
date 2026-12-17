@@ -1,0 +1,2 @@
+import os;
+native main { own let a = os_command("a"); os_command_free(a); println(a); }

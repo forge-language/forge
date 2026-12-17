@@ -795,6 +795,14 @@ native main {
                 self.assertEqual(result.stderr.strip(), f"forge-fg: unsupported self-hosted token: {word}")
                 self.assertFalse(output.exists())
 
+        for word in ("own", "move", "borrow"):
+            with self.subTest(word=word):
+                self.source.write_text(f"native main {{ {word} let s: string = \"x\"; }}")
+                result = self.invoke(self.source, "-o", output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.strip(), f"forge-fg: ownership syntax unsupported in forge-fg: {word}")
+                self.assertFalse(output.exists())
+
         words = (*reserved, "let", "println", "match")
         bindings = [f"let {word}_value: int = 1;" for word in words]
         self.source.write_text("native main { " + " ".join(bindings) + " }")

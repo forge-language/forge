@@ -147,6 +147,7 @@ struct Stmt {
             ForgeStr name;
             ForgeType type;
             Expr *init;
+            int resource; /* ForgeResource of an owned handle, set by semantic checking. */
         } let;
         Expr *expr;
         Expr *ret;

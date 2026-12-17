@@ -1,6 +1,14 @@
 # Ownership, loans, and resource lifetimes
 
-Status: **Draft / Proposed**, 2026-10-17. Owner: Forge maintainers (decision owner unassigned); drafting agent: ownership contract lane. Human decision: **pending** under [RFC_PROCESS.md](../../RFC_PROCESS.md). This document does not accept or implement plan tasks 6–9 or 11–14. No issue was posted by this drafting task.
+Status: **Accepted 2026-12-16 by repository owner**
+
+## Decisions
+
+1. The SDK effect manifest declares allocation provenance per resource kind. `own` opts a binding into checking; it never proves allocation. Same-kind owned bindings can move an entire resource, not copy its integer representation.
+2. Failed allocation or publication creates no owner. A zero token stays Unowned, never enters cleanup, and may be tested or replaced. A known failure branch cannot release it.
+3. The allocator named by the manifest owns cleanup. Native code releases live heap tokens in reverse initialization order on normal exits and before overwrite. Arena strings, views, builders and snapshots stay with their arena. Literals have no destructor. JavaScript checks the same transitions without native destruction. The self-hosted subset rejects ownership syntax.
+
+Slice A covers lexical resource cleanup. The following baseline and design alternatives record the original proposal; loan regions and suspension/transfer rules belong to later slices.
 
 ## Problem and recommendation
 

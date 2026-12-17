@@ -4,7 +4,19 @@
 #include "common.h"
 #include "ast.h"
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+
+typedef enum { EFFECT_NONE, EFFECT_ALLOCATE, EFFECT_BORROW, EFFECT_RELEASE,
+               EFFECT_CONSUME, EFFECT_RESET } ForgeEffect;
+typedef enum { RESOURCE_NONE, RESOURCE_COMMAND, RESOURCE_MUTEX, RESOURCE_GPU,
+               RESOURCE_VIEW, RESOURCE_BUILDER, RESOURCE_ARENA, RESOURCE_PROCESS,
+               RESOURCE_TCP, RESOURCE_UDP, RESOURCE_HTTP, RESOURCE_SERVER,
+               RESOURCE_THREAD } ForgeResource;
+
+/* Release symbol for compiler-managed owners; *failure is the allocator's
+ * no-owner sentinel. NULL means the kind cannot be an `own` binding. */
+const char *forge_resource_cleanup(ForgeResource kind, int64_t *failure);
 
 typedef struct {
     ForgeStr fr_name;
@@ -12,6 +24,8 @@ typedef struct {
     /* Result followed by arguments: v=void, i=int, f=float, s=string,
      * p=pointer. Integer runtime handles remain integers. */
     const char *signature;
+    ForgeEffect effect;
+    ForgeResource resource;
 } ForgeStdFn;
 
 typedef struct {

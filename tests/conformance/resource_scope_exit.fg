@@ -1,0 +1,2 @@
+import os;
+native main { { own let a = os_command("a"); own let b = move a; println(b != 0); } println(2); }

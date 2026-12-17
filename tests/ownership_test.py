@@ -18,6 +18,27 @@ BRIDGE = r'''
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef TRACE_COMMANDS
+#include <stdio.h>
+static int64_t tokens[16];
+static int count;
+int64_t __real_fr_os_command(const char *);
+void __real_fr_os_command_free(int64_t);
+int64_t __wrap_fr_os_command(const char *name) {
+    return tokens[++count] = __real_fr_os_command(name);
+}
+void __wrap_fr_os_command_free(int64_t token) {
+    if (!token) abort();
+    for (int i = count; i; --i) {
+        if (tokens[i] != token) continue;
+        tokens[i] = 0;
+        printf("drop %d\n", i);
+        __real_fr_os_command_free(token);
+        return;
+    }
+    abort();
+}
+#endif
 int64_t same_address(const char *a, const char *b) { return a == b; }
 typedef struct { const char *text; int64_t tag; } TextItem;
 typedef struct { TextItem left, right; } TextPair;
@@ -90,6 +111,43 @@ class OwnershipExecutionTests(unittest.TestCase):
             self.assertEqual(result.stdout, expected)
             if expected_diagnostic:
                 self.assertIn(expected_diagnostic, result.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'GNU linker wrapping')
+    def test_resource_cleanup(self):
+        cases = {
+            'scope': ('{own let a=os_command("a");own let b=move a;own let c=os_command("c");}', [2, 1]),
+            'early_return': ('own let a=os_command("a");{own let a=os_command("b");return 1-os_command_arg(a,"x");}', [2, 1]),
+            'assignment': ('own let a=os_command("a");own let b=os_command("b");a=os_command("c");', [1, 2, 3]),
+            'allocation_failure': ('own let a=os_command("");if(a!=0){return 1;}a=os_command("ok");', [2]),
+            'explicit': ('own let a=os_command("a");os_command_free(a);', [1]),
+            'loop': ('for(let i:int=0;i<2;i=i+1){own let a=os_command("a");if(i){break;}continue;}', [1, 2]),
+        }
+        for event, (body, order) in cases.items():
+            with self.subTest(event=event):
+                self.run_source('import os;native main{' + body + '}',
+                                ''.join(f'drop {i}\n' for i in order),
+                                flags=['-DTRACE_COMMANDS', '-Wl,--wrap=fr_os_command,--wrap=fr_os_command_free'])
+
+    def test_resource_rejections(self):
+        cases = {
+            'scope': ('{own let b=move a;}println(a);', 'moved'),
+            'early_return': ('os_command_free(a);return a;', 'released'),
+            'assignment': ('a=0;', 'resource'),
+            'allocation_failure': ('if(a==0){os_command_free(a);}', 'unowned'),
+            'double_release': ('os_command_free(a);os_command_free(a);', 'released'),
+            'join': ('if(a){os_command_free(a);}println(a);', 'released'),
+            'loop': ('while(1){os_command_free(a);}', 'released'),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            fg = Path(directory) / 'test.fg'
+            for event, (body, diagnostic) in cases.items():
+                fg.write_text('import os;native main{own let a:int=os_command("");' + body + '}')
+                for mode in ('--emit-c', '--emit-js'):
+                    with self.subTest(event=event, mode=mode):
+                        result = subprocess.run([config.forge, str(fg), mode, '-o', str(fg.with_suffix('.out'))],
+                                                text=True, capture_output=True, timeout=20)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(diagnostic, result.stderr)
 
     def test_string_index_uses_resolved_field_and_function_types(self):
         self.run_source('''const TEXT="global";

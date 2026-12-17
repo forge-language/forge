@@ -17,6 +17,9 @@ typedef struct {
     ForgeType type;
     uint32_t decl_id;
     bool owned;
+    bool released; /* Selects the diagnostic for an unavailable resource. */
+    bool unowned;  /* Inside a branch that proved the allocation failed. */
+    ForgeResource resource; /* Kind of an owned handle, RESOURCE_NONE otherwise. */
     uint32_t shared; /* Active loan count for owners, one-based loan index for views. */
 } Local;
 typedef struct { size_t owner, view; } SharedLoan;
@@ -102,6 +105,20 @@ static Local *local(Check *c, ForgeStr name) {
      * bindings. The index itself never retains this reallocatable pointer. */
     size_t i = forge_local_find(&c->local_index, c->locals, c->count, sizeof(*c->locals), name);
     return i == SIZE_MAX ? NULL : &c->locals[i];
+}
+static const char *unavailable(const Local *l) {
+    return l->released ? "use of released resource" : l->owned ? "use of moved owned value" : "uninitialized value";
+}
+static const ForgeStdFn *std_function(Check *c, Expr *e) {
+    if (!e || e->kind != EXPR_CALL) return NULL;
+    const ForgeStdFn *f = forge_std_lookup(&c->program_std, e->as.call.name);
+    if (!f && c->program->library.present) f = forge_std_lookup(&c->library_std, e->as.call.name);
+    return f;
+}
+/* Allocation provenance comes from the effect manifest, never from `own`. */
+static ForgeResource allocation(Check *c, Expr *e) {
+    const ForgeStdFn *f = std_function(c, e);
+    return f && f->effect == EFFECT_ALLOCATE ? f->resource : RESOURCE_NONE;
 }
 static void truncate_scope(Check *c, size_t count) {
     while (c->loan_count && c->loans[c->loan_count - 1].view >= count) {
@@ -484,6 +501,16 @@ static ForgeType call(Check *c, Expr *site, ForgeStr module, ForgeStr name, Expr
                 require(signature_type(standard->signature[i+1]),value,name,args[i]->span);
             }
         }
+        Local *held = !println && count && args[0]->kind == EXPR_IDENT ? local(c, args[0]->as.ident) : NULL;
+        if (held && held->resource && standard->effect != EFFECT_NONE) {
+            if (held->resource != standard->resource)
+                error_at(args[0]->span, name, "wrong resource kind for");
+            else if (standard->effect == EFFECT_RELEASE || standard->effect == EFFECT_CONSUME) {
+                if (held->unowned) error_at(args[0]->span, args[0]->as.ident, "cannot release unowned resource");
+                c->initialized[held - c->locals] = 0;
+                held->released = true;
+            }
+        }
         return println ? forge_type_void() : signature_type(standard->signature[0]);
     }
     if (!binary) reject(name, "unknown function", invalid());
@@ -519,7 +546,7 @@ static ForgeType expression_mode(Check *c, Expr *e, ExprUse use) {
                 error(e->as.ident, "shared borrow only permits reading");
             size_t index = (size_t)(l - c->locals);
             if (c->reachable && !c->initialized[index])
-                error(e->as.ident, l->owned ? "use of moved owned value" : "uninitialized value");
+                error(e->as.ident, unavailable(l));
             if (l->owned && l->type.kind == TY_STRUCT && use != USE_FIELD_BASE && use != USE_MOVE)
                 error(e->as.ident, "implicit copy of owned record");
             if (c->reachable && l->owned) {
@@ -633,6 +660,7 @@ static ForgeType consume_owned(Check *c, Expr *source, ForgeType target, ForgeSt
         reject(operation, target.kind == TY_STRING ? "move requires a named owned string for"
                                                   : "move requires a named owned record of matching type for", invalid());
     c->initialized[binding - c->locals] = 0;
+    binding->released = false;
     return value;
 }
 static InitRank *snapshot(Check *c, size_t count) {
@@ -661,6 +689,17 @@ static void condition(Check *c, Expr *e) {
 }
 static int literal_truth(Expr *);
 static void statement(Check *, Stmt *);
+/* `owner == sentinel` or `owner != sentinel` for an owned resource names the
+ * branch in which allocation failed; no owner exists there (RFC decision 2). */
+static size_t failure_probe(Check *c, Expr *cond) {
+    if (cond->kind != EXPR_BINARY || (cond->as.binary.op != BIN_EQ && cond->as.binary.op != BIN_NE) ||
+        cond->as.binary.left->kind != EXPR_IDENT || cond->as.binary.right->kind != EXPR_INT) return SIZE_MAX;
+    Local *l = local(c, cond->as.binary.left->as.ident);
+    int64_t failure;
+    if (!l || !l->resource || !forge_resource_cleanup(l->resource, &failure) ||
+        cond->as.binary.right->as.int_val != failure) return SIZE_MAX;
+    return (size_t)(l - c->locals);
+}
 static void check_loop(Check *c, Expr *cond, Block *body, Stmt *step) {
     LoopFlow loop = {.parent = c->loop, .locals = c->count};
     size_t count = loop.locals;
@@ -679,7 +718,7 @@ static void check_loop(Check *c, Expr *cond, Block *body, Stmt *step) {
             if (c->initialized[i]) continue;
             Expr *use = loop.entry_reads ? loop.entry_reads[i] : NULL;
             if (use)
-                error_at(expr_diagnostic_span(use), use->as.ident, "use of moved owned value");
+                error_at(expr_diagnostic_span(use), use->as.ident, unavailable(&c->locals[i]));
             /* A break which inherits the entry value may run on a later iteration. */
             if (loop.breaks && loop.breaks[i] <= c->loops) loop.breaks[i] = 0;
         }
@@ -699,8 +738,21 @@ static void statement(Check *c, Stmt *s) {
     switch (s->kind) {
     case STMT_LET: {
         Expr *init = s->as.let.init;
+        ForgeResource resource = RESOURCE_NONE;
+        if (s->let_flags.owned_ && init) {
+            Local *source = init->kind == EXPR_MOVE && init->as.move_expr->kind == EXPR_IDENT
+                ? local(c, init->as.move_expr->as.ident) : NULL;
+            resource = source ? source->resource : allocation(c, init);
+            int64_t failure;
+            if (resource && !forge_resource_cleanup(resource, &failure))
+                error(s->as.let.name, "owned binding requires a compiler-released resource kind for");
+            if (resource && c->coroutine_group)
+                error(s->as.let.name, "owned resource unsupported in coroutine for");
+            if (resource && !s->let_flags.annotated) s->as.let.type = forge_type_int();
+        }
+        s->as.let.resource = (int)resource;
         bool owned_struct = s->let_flags.owned_ && s->as.let.type.kind == TY_STRUCT;
-        if (s->let_flags.owned_ && (!init || (s->as.let.type.kind != TY_STRING && !owned_struct)))
+        if (s->let_flags.owned_ && !resource && (!init || (s->as.let.type.kind != TY_STRING && !owned_struct)))
             error(s->as.let.name,"owned bindings require initialized strings or declared value records for");
         if (owned_struct) {
             StructDecl *record = owned_record(c, s->as.let.type, location, 0);
@@ -727,6 +779,7 @@ static void statement(Check *c, Stmt *s) {
         }
         s->decl_id = declare(c, s->as.let.name, s->as.let.type, s->as.let.init != NULL, location);
         c->locals[c->count-1].owned=s->let_flags.owned_;
+        c->locals[c->count-1].resource=resource;
         if (owner != SIZE_MAX) {
             if (c->loan_count == UINT32_MAX) forge_die("too many simultaneous shared loans");
             c->loans = forge_array_reserve(c->loans, c->loan_count, &c->loan_capacity, sizeof(*c->loans), 4);
@@ -745,12 +798,20 @@ static void statement(Check *c, Stmt *s) {
         ForgeType value = expression_mode(c, s->as.assign.value, USE_ASSIGN);
         if (l->owned && l->type.kind == TY_STRUCT && value.kind == UNKNOWN)
             error(s->as.assign.name, "owned record requires a value with a known record type for");
+        if (l->resource && allocation(c, s->as.assign.value) != l->resource)
+            error(s->as.assign.name, "owned resource assignment requires a matching allocation for");
+        l->released = false;
         require(l->type, value, s->as.assign.name, s->as.assign.value->span);
         c->initialized[l - c->locals] = c->loops + 1; break;
     }
     case STMT_EXPR: expression_mode(c, s->as.expr, USE_DISCARD); break;
     case STMT_RETURN:
         /* Coroutines evaluate and discard their return expression. */
+        if (s->as.ret && s->as.ret->kind == EXPR_IDENT) {
+            Local *l = local(c, s->as.ret->as.ident);
+            if (l && l->resource && c->initialized[l - c->locals])
+                error(s->as.ret->as.ident, "owned resource cannot escape by return");
+        }
         if (c->result.kind == UNKNOWN) {
             if (expression(c, s->as.ret).kind == FUNCTION_REFERENCE)
                 error(forge_str("return"), "type mismatch for");
@@ -759,9 +820,13 @@ static void statement(Check *c, Stmt *s) {
     case STMT_IF: {
         condition(c, s->as.if_stmt.cond);
         size_t n = c->count;
+        size_t probe = failure_probe(c, s->as.if_stmt.cond);
+        bool failed_then = probe != SIZE_MAX && s->as.if_stmt.cond->as.binary.op == BIN_EQ;
         InitRank *before = NULL;
         collect_edge(c, &before, n);
+        if (probe != SIZE_MAX) c->locals[probe].unowned = failed_then;
         block(c, s->as.if_stmt.then_br);
+        if (probe != SIZE_MAX) c->locals[probe].unowned = !failed_then;
         bool then_next = c->reachable;
         bool else_next = before != NULL;
         InitRank *joined = before;
@@ -773,6 +838,7 @@ static void statement(Check *c, Stmt *s) {
             else_next = c->reachable;
             free(before);
         }
+        if (probe != SIZE_MAX) c->locals[probe].unowned = false;
         collect_edge(c, &joined, n);
         enter_edge(c, joined, n);
         /* Definite initialization requires both arms, but a known exiting

@@ -191,7 +191,8 @@ class SemanticContractTests(unittest.TestCase):
         sdk = Path(config.root) if config.root else Path(config.forge).resolve().parents[1]
         headers = '\n'.join(path.read_text() for path in (sdk / 'include').rglob('*.h'))
         headers = re.sub(r'/\*.*?\*/', '', headers, flags=re.DOTALL)
-        rows = re.findall(r'STD_FN\("(\w+)", "(\w+)", "([visfp]+)"\)', registry)
+        rows = re.findall(r'STD_FN\("(\w+)", "(\w+)", "([visfp]+)", '
+                          r'(?:NONE|ALLOCATE|BORROW|RELEASE|CONSUME|RESET), [A-Z]+\)', registry)
         self.assertEqual(len(rows), len(re.findall(r'^\s*STD_FN\(', registry, re.MULTILINE)))
         self.assertGreater(len(rows), 150)
 

@@ -53,6 +53,10 @@ typedef struct {
     size_t process_probes;
     CgMap capture_structs; /* Built on first aggregate capture. */
     size_t move_temp;
+    /* Live compiler-released resources, innermost last. A unique pointer per
+     * binding keeps cleanup correct when an inner binding shadows the name. */
+    struct CgRelease { uint32_t decl_id; const char *release; int64_t failure; size_t id; } *releases;
+    size_t release_count, release_cap, loop_releases;
     char private_prefix[sizeof(size_t) * CHAR_BIT + 24];
     const char *module_prefix;
     CaptureShape *capture_shapes;
@@ -94,6 +98,8 @@ static void cg_leave(Codegen *cg) { cg->depth--; }
 static void cg_begin_function(Codegen *cg) {
     forge_local_truncate(&cg->local_index, 0);
     cg->local_count = 0;
+    cg->release_count = 0;
+    cg->loop_releases = 0;
     cg->continue_label = 0;
     cg->next_coro_slot = 0;
     cg->resume_step = 0;
@@ -352,6 +358,12 @@ static void cg_free_symbols(Codegen *cg) {
     forge_std_lookup_free(&cg->std);
 }
 
+static const struct CgRelease *cg_release_of(Codegen *cg, uint32_t decl_id) {
+    for (size_t i = cg->release_count; i--;)
+        if (cg->releases[i].decl_id == decl_id) return &cg->releases[i];
+    return NULL;
+}
+
 static void cg_push_local(Codegen *cg, ForgeStr name) {
     cg->locals = forge_array_reserve(cg->locals, cg->local_count,
         &cg->local_cap, sizeof(*cg->locals), 8);
@@ -576,6 +588,14 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
     case EXPR_MOVE:
         if (e->as.move_expr && e->as.move_expr->kind == EXPR_IDENT) {
             ForgeStr name = e->as.move_expr->as.ident;
+            const struct CgRelease *handle = cg_release_of(cg,
+                expr_facts(cg->prog, cg->expansion, e->as.move_expr).decl_id);
+            if (handle) {
+                fprintf(cg->out, "%smove_handle(&", private_prefix(cg));
+                emit_binding(cg, name);
+                fprintf(cg->out, ", INT64_C(%lld))", (long long)handle->failure);
+                break;
+            }
             if (e->type.kind == TY_STRUCT)
                 fprintf(cg->out, "%smove_record_%.*s(&", private_prefix(cg), (int)e->type.struct_name.len,
                         e->type.struct_name.data);
@@ -708,6 +728,19 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
         }
         if (emit_thread_call(cg, name, e->as.call.args, e->as.call.arg_count)) break;
         const char *mapped_name = forge_std_lookup_c_name(&cg->std, name);
+        const ForgeStdFn *effect = forge_std_lookup(&cg->std, name);
+        const struct CgRelease *released = effect && effect->effect == EFFECT_RELEASE &&
+            e->as.call.arg_count == 1 && e->as.call.args[0]->kind == EXPR_IDENT
+            ? cg_release_of(cg, expr_facts(cg->prog, cg->expansion, e->as.call.args[0]).decl_id) : NULL;
+        if (released) {
+            /* An explicit release leaves the no-owner sentinel for scope exit. */
+            fprintf(cg->out, "(%s(", mapped_name);
+            emit_binding(cg, e->as.call.args[0]->as.ident);
+            fputs("), ", cg->out);
+            emit_binding(cg, e->as.call.args[0]->as.ident);
+            fprintf(cg->out, " = INT64_C(%lld))", (long long)released->failure);
+            break;
+        }
         if (mapped_name && strcmp(mapped_name, "fr_str_view_at") == 0 &&
             cg->safe_view_at_view.len && e->as.call.arg_count == 2 &&
             e->as.call.args[0]->kind == EXPR_IDENT &&
@@ -1093,12 +1126,32 @@ static void emit_coro_fn(Codegen *cg, CoroDecl *coro, bool checked_without_recei
     free(layout.slots);
 }
 
+/* Reverse initialization order; moved, released and failed slots hold the
+ * allocator's sentinel and are skipped. */
+static void emit_releases_from(Codegen *cg, size_t first) {
+    for (size_t i = cg->release_count; i-- > first;) {
+        const struct CgRelease *r = &cg->releases[i];
+        cg_line(cg, "if (*%sr%zu != INT64_C(%lld)) %s(*%sr%zu);", private_prefix(cg), r->id,
+                (long long)r->failure, r->release, private_prefix(cg), r->id);
+    }
+}
+
 /* Local declarations are a stack: exiting a generated C block restores the
  * outer binding and its type rather than overwriting it during shadowing. */
 static void emit_block_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro) {
-    size_t saved_locals = cg->local_count;
+    size_t saved_locals = cg->local_count, saved_releases = cg->release_count;
     emit_stmts(cg, s, proc_var, in_coro);
+    emit_releases_from(cg, saved_releases);
+    cg->release_count = saved_releases;
     forge_local_truncate(&cg->local_index, saved_locals); cg->local_count = saved_locals;
+}
+
+/* break and continue leave every resource declared inside the loop body. */
+static void emit_loop_body(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro) {
+    size_t saved = cg->loop_releases;
+    cg->loop_releases = cg->release_count;
+    emit_block_stmts(cg, s, proc_var, in_coro);
+    cg->loop_releases = saved;
 }
 
 static void emit_if_stmt(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro) {
@@ -1911,6 +1964,15 @@ static void emit_local_let(Codegen *cg, Stmt *s) {
     }
     fputs(";\n", cg->out);
     cg_push_local(cg, s->as.let.name);
+    int64_t failure;
+    const char *release = forge_resource_cleanup((ForgeResource)s->as.let.resource, &failure);
+    if (!release) return;
+    cg->releases = forge_array_reserve(cg->releases, cg->release_count, &cg->release_cap,
+                                       sizeof(*cg->releases), 8);
+    size_t id = cg->move_temp++;
+    cg->releases[cg->release_count++] = (struct CgRelease){s->decl_id, release, failure, id};
+    cg_line(cg, "int64_t *%sr%zu = &%.*s;", private_prefix(cg), id,
+            (int)s->as.let.name.len, s->as.let.name.data);
 }
 
 static void emit_append_loop_legacy(Codegen *cg, Stmt *loop,
@@ -1919,7 +1981,7 @@ static void emit_append_loop_legacy(Codegen *cg, Stmt *loop,
     emit_expr(cg, loop->as.while_stmt.cond);
     fputs(") {\n", cg->out);
     cg->indent++;
-    emit_block_stmts(cg, loop->as.while_stmt.body->first, proc_var, in_coro);
+    emit_loop_body(cg, loop->as.while_stmt.body->first, proc_var, in_coro);
     cg->indent--;
     cg_line(cg, "}");
 }
@@ -2098,7 +2160,7 @@ static void emit_reserved_builder_loop(Codegen *cg, CgReservedBuilderLoop plan,
     cg->indent++;
     cg_line(cg, "while (%.*s < %.*s) {", (int)index.len, index.data, (int)bound.len, bound.data);
     cg->indent++;
-    emit_block_stmts(cg, loop->as.while_stmt.body->first, proc_var, false);
+    emit_loop_body(cg, loop->as.while_stmt.body->first, proc_var, false);
     cg->indent--;
     cg_line(cg, "}");
     cg->indent--;
@@ -2165,7 +2227,7 @@ static bool emit_mersenne_loop_version(Codegen *cg, Stmt *loop,
     emit_expr(cg, loop->as.while_stmt.cond);
     fputs(") {\n", cg->out);
     cg->indent++;
-    emit_block_stmts(cg, loop->as.while_stmt.body->first, proc_var, false);
+    emit_loop_body(cg, loop->as.while_stmt.body->first, proc_var, false);
     cg->indent--;
     cg_line(cg, "}");
     cg->indent--;
@@ -2553,6 +2615,24 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
                 fputs("return FR_CORO_DONE;\n", cg->out);
                 break;
             }
+            if (cg->release_count) {
+                /* Evaluate the result while every owner is still live. */
+                fputs("{\n", cg->out);
+                cg->indent++;
+                if (s->as.ret) {
+                    cg_indent(cg);
+                    c_type_name(cg->out, expr_facts(cg->prog, cg->expansion, s->as.ret).type);
+                    fprintf(cg->out, " %sresult = ", private_prefix(cg));
+                    emit_expr(cg, s->as.ret);
+                    fputs(";\n", cg->out);
+                }
+                emit_releases_from(cg, 0);
+                if (s->as.ret) cg_line(cg, "return %sresult;", private_prefix(cg));
+                else cg_line(cg, "return;");
+                cg->indent--;
+                cg_line(cg, "}");
+                break;
+            }
             fputs("return ", cg->out);
             if (s->as.ret) emit_expr(cg, s->as.ret);
             fputs(";\n", cg->out);
@@ -2591,7 +2671,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
             /* C's own `continue` is correct for a while loop. */
             int saved_cont = cg->continue_label;
             cg->continue_label = 0;
-            emit_block_stmts(cg, s->as.while_stmt.body->first, proc_var, in_coro);
+            emit_loop_body(cg, s->as.while_stmt.body->first, proc_var, in_coro);
             cg->continue_label = saved_cont;
             cg->safe_increment = saved_increment;
             cg->safe_view_at_view = saved_view_at_view;
@@ -2609,7 +2689,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
                 fputs(") {\n", cg->out);
                 cg->indent++;
                 cg->continue_label = 0;
-                emit_block_stmts(cg, s->as.while_stmt.body->first, proc_var, false);
+                emit_loop_body(cg, s->as.while_stmt.body->first, proc_var, false);
                 cg->continue_label = saved_cont;
                 cg->indent--;
                 cg_line(cg, "}");
@@ -2623,6 +2703,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
         case STMT_FOR: {
             Stmt *saved_increment = cg->safe_increment;
             size_t saved_locals = cg->local_count;
+            size_t saved_releases = cg->release_count;
             bool inline_step = for_step_inlinable(s->as.for_stmt.step) &&
                 !(in_coro && s->as.for_stmt.step && received_expr(s->as.for_stmt.step));
             int saved_cont = cg->continue_label;
@@ -2643,7 +2724,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
                 fputs(") {\n", cg->out);
                 cg->indent++;
                 cg->continue_label = 0;
-                emit_block_stmts(cg, s->as.for_stmt.body->first, proc_var, in_coro);
+                emit_loop_body(cg, s->as.for_stmt.body->first, proc_var, in_coro);
                 cg->continue_label = saved_cont;
                 cg->indent--;
                 cg_indent(cg);
@@ -2659,7 +2740,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
                 fputs(") {\n", cg->out);
                 cg->indent++;
                 cg->continue_label = s->as.for_stmt.step ? label : 0;
-                emit_block_stmts(cg, s->as.for_stmt.body->first, proc_var, in_coro);
+                emit_loop_body(cg, s->as.for_stmt.body->first, proc_var, in_coro);
                 cg->continue_label = saved_cont;
                 if (s->as.for_stmt.step) {
                     cg_line(cg, "__forge_cont_%d: ;", label);
@@ -2669,6 +2750,8 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
                 cg_indent(cg);
                 fputs("}\n", cg->out);
             }
+            emit_releases_from(cg, saved_releases);
+            cg->release_count = saved_releases;
             cg->indent--;
             cg_indent(cg);
             fputs("}\n", cg->out);
@@ -2677,9 +2760,11 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
             break;
         }
         case STMT_BREAK:
+            emit_releases_from(cg, cg->loop_releases);
             cg_line(cg, "break;");
             break;
         case STMT_CONTINUE:
+            emit_releases_from(cg, cg->loop_releases);
             if (cg->continue_label) cg_line(cg, "goto __forge_cont_%d;", cg->continue_label);
             else cg_line(cg, "continue;");
             break;
@@ -2730,13 +2815,30 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
             cg_line(cg, "  if (ready < 0) return FR_CORO_ERROR; }");
             break;
         }
-        case STMT_ASSIGN:
+        case STMT_ASSIGN: {
+            const struct CgRelease *owner = cg_release_of(cg, s->decl_id);
+            if (owner) {
+                /* Overwrite releases the previous owner after the new value exists. */
+                cg_line(cg, "{");
+                cg->indent++;
+                cg_indent(cg);
+                fprintf(cg->out, "int64_t %snext = ", private_prefix(cg));
+                emit_expr(cg, s->as.assign.value);
+                fputs(";\n", cg->out);
+                cg_line(cg, "if (*%sr%zu != INT64_C(%lld)) %s(*%sr%zu);", private_prefix(cg), owner->id,
+                        (long long)owner->failure, owner->release, private_prefix(cg), owner->id);
+                cg_line(cg, "*%sr%zu = %snext;", private_prefix(cg), owner->id, private_prefix(cg));
+                cg->indent--;
+                cg_line(cg, "}");
+                break;
+            }
             cg_indent(cg);
             emit_binding(cg, s->as.assign.name);
             fputs(" = ", cg->out);
             emit_assignment_rhs(cg, s);
             fputs(";\n", cg->out);
             break;
+        }
         case STMT_MATCH: {
             if (!in_coro && emit_return_match_switch(cg, s, proc_var)) break;
             cg_indent(cg);
@@ -3221,6 +3323,11 @@ static void emit_ownership_helpers(Codegen *cg) {
           "    msg->payload = copy;\n"
           "    return 1;\n"
           "}\n\n");
+    emit_private_source(cg, "static inline int64_t __forge_move_handle(int64_t *source, int64_t empty) {\n"
+          "    int64_t value = *source;\n"
+          "    *source = empty;\n"
+          "    return value;\n"
+          "}\n\n");
     emit_private_source(cg, "static inline const char *__forge_move_string(const char **source) {\n"
           "    const char *value = *source;\n"
           "    *source = NULL;\n"
@@ -3257,7 +3364,7 @@ static void emit_receive_handler(Codegen *cg, ProcessDecl *proc) {
         fprintf(cg->out, " %.*s = %smsg->value%s;\n", (int)param->name.len, param->name.data, prefix,
                 param->type.kind == TY_BOOL ? " != 0" : "");
     }
-    emit_stmts(cg, proc->on_receive->first, handle, false);
+    emit_block_stmts(cg, proc->on_receive->first, handle, false);
     cg->indent = 0;
     fputs("}\n\n", cg->out);
 }
@@ -3354,11 +3461,11 @@ void codegen_emit_library(Program *prog, FILE *out_c, FILE *out_h, const char *r
         emit_bounded_mod_pow(&cg, fn);
         emit_invariant_mod_descriptors(&cg, fn);
         emit_periodic_view_sum(&cg, fn);
-        emit_stmts(&cg, fn->body.first, NULL, false);
+        emit_block_stmts(&cg, fn->body.first, NULL, false);
         cg.indent = 0;
         fputs("}\n\n", out_c);
     }
-    free(cg.locals);
+    free(cg.locals); free(cg.releases);
     cg_free_symbols(&cg);
 }
 
@@ -3438,7 +3545,7 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
         emit_bounded_mod_pow(&cg, fn);
         emit_invariant_mod_descriptors(&cg, fn);
         emit_periodic_view_sum(&cg, fn);
-        emit_stmts(&cg, fn->body.first, NULL, false);
+        emit_block_stmts(&cg, fn->body.first, NULL, false);
         cg.indent = 0;
         fputs("}\n\n", out);
     }
@@ -3458,7 +3565,7 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
             emit_bounded_mod_pow(&cg, fn);
             emit_invariant_mod_descriptors(&cg, fn);
             emit_periodic_view_sum(&cg, fn);
-            emit_stmts(&cg, fn->body.first, NULL, false);
+            emit_block_stmts(&cg, fn->body.first, NULL, false);
             cg.indent = 0;
             fputs("}\n\n", out);
         }
@@ -3474,7 +3581,7 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
         cg.indent = 1;
         cg_begin_function(&cg);
         cg.process_index = i;
-        emit_stmts(&cg, pd->body.first, proc_arg, false);
+        emit_block_stmts(&cg, pd->body.first, proc_arg, false);
         cg.indent = 0;
         fputs("}\n\n", out);
     }
@@ -3488,11 +3595,11 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
         cg_begin_function(&cg);
         cg.prove_loop_increments = true;
         cg_line(&cg, "fr_os_set_args(argc, argv);");
-        emit_stmts(&cg, native_main->body.first, NULL, false);
+        emit_block_stmts(&cg, native_main->body.first, NULL, false);
         cg_line(&cg, "return 0;");
         cg.indent = 0;
         fputs("}\n", out);
-        free(cg.locals);
+        free(cg.locals); free(cg.releases);
         cg_free_symbols(&cg);
         return;
     }
@@ -3502,7 +3609,7 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
 
     if (!entry) {
         fputs("int main(void) { return 0; }\n", out);
-        free(cg.locals);
+        free(cg.locals); free(cg.releases);
         cg_free_symbols(&cg);
         return;
     }
@@ -3561,6 +3668,6 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
     cg_line(&cg, "return 0;");
     cg.indent = 0;
     fputs("}\n", out);
-    free(cg.locals);
+    free(cg.locals); free(cg.releases);
     cg_free_symbols(&cg);
 }

@@ -124,6 +124,8 @@ static int supported_standard(const char *name_) {
                                     "fr_str_builder_char",
                                     "fr_str_builder_finish",
                                     "fr_str_builder_finish_take",
+                                    "fr_os_command",
+                                    "fr_os_command_free",
 
                                     "fr_abs_i",
                                     "fr_abs_f",
@@ -500,6 +502,9 @@ static void emit_runtime(const Program *prog, FILE *out) {
   if (utf8) fputs("index,", out);
   fputs("println:(...v)=>console.log(v."
       "map(x=>typeof x==='boolean'?(x?'1':'0'):String(x)).join('')),\n", out);
+  /* Commands only carry ownership state here; release is a no-op. */
+  if (imports_module(prog, "os"))
+    fputs("fr_os_command:s=>s?1n:0n,fr_os_command_free:()=>{},\n", out);
   if (strings) fputs(
       "fr_str_len:s=>i(readBytes(s).length),fr_str_concat:(a,b)=>a+b,fr_str_eq:(a,"
       "b)=>i(a===b),fr_str_sub:(s,a,n)=>{if(a<0n||n<0n)return null;return "

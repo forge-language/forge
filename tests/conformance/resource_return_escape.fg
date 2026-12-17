@@ -1,0 +1,3 @@
+import os;
+fn f(): int { own let a = os_command("a"); return a; }
+native main { println(f()); }
