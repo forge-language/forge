@@ -164,6 +164,7 @@ static const ForgeStdFn JSON_FNS[] = {
 
 static const ForgeStdFn PROCESS_FNS[] = {
     STD_FN("proc_run", "fr_proc_run", "is"),
+    STD_FN("proc_run_cmd", "fr_proc_run_cmd", "ii"),
     STD_FN("proc_run_forge", "fr_proc_run_forge", "issssss"),
     STD_FN("proc_output", "fr_proc_output", "s"),
     STD_FN("proc_start_forge", "fr_proc_start_forge", "issssss"),

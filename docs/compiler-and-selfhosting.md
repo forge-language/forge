@@ -44,6 +44,8 @@ C 파일을 쓰거나 네이티브 컴파일러를 호출하기 전에 FG로 구
 
 `os_command(program)`, `os_command_arg(handle, argument)`, `os_command_run(handle)`, `os_command_free(handle)`는 셸 없이 외부 프로그램을 호출합니다. 인수는 복사되어 명령 객체가 소유하며, 호출자는 반드시 free해야 합니다. 최대 추가 인수는 256개, 각 프로그램/인수는 65,536바이트입니다. 반환 코드는 실행 파일 없음 127, 기타 실행 실패 126, 정상 실행 시 자식 종료 코드입니다. POSIX 시그널 종료는 `128 + signal`입니다. `os_temp_file()`은 호출자가 삭제해야 하는 빈 임시 파일을 만들고, `os_executable_path()`는 현재 실행 파일 경로, `os_same_file(a, b)`는 실제 파일 동일성을 반환합니다. 핸들은 신뢰하는 불투명 값으로 다루며 free/reset 뒤 재사용하지 않습니다.
 
+`proc_run_cmd(handle)`는 `os_command` 핸들을 셸 없이 실행하고 표준 출력(최대 1 MiB)을 캡처하여 `proc_output()`으로 읽게 합니다. 핸들은 빌려 쓰므로 호출자가 계속 `os_command_free`를 호출해야 하며, 반환 코드는 `os_command_run`과 같습니다. `proc_run(command)`은 기존처럼 시스템 셸로 명령을 실행하고 종료 코드를 그대로 반환하지만, 프로세스당 한 번 stderr에 `forge: warning: proc_run uses the shell; use os_command`를 출력합니다. `proc_output()`은 호출한 스레드의 마지막 `proc_run`/`proc_run_cmd`/`proc_run_forge` 결과이며 스레드마다 독립적입니다.
+
 파일 쓰기 API는 버퍼 flush/close 실패도 보고합니다. 컴파일러는 입력과 출력의 파일 동일성을 확인하고 쓰기 오류를 실패로 처리합니다. 이는 전체 타입 또는 메모리 안전성 검사의 대체가 아닙니다.
 
 ## Docker

@@ -160,6 +160,32 @@ class DriverTest(unittest.TestCase):
         binary = self.root / ('hello world.exe' if os.name == 'nt' else 'hello world')
         self.assertGreater(int(subprocess.check_output([str(binary)], text=True)), 0)
 
+    @unittest.skipIf(os.name == 'nt', 'uses POSIX printf')
+    def test_proc_run_cmd_captures_output_without_a_shell(self):
+        marker = self.root / 'shell-ran'
+        self.source.write_text(
+            'import os; import proc; native main {\n'
+            '    let cmd: int = os_command("printf");\n'
+            '    os_command_arg(cmd, "%s|");\n'
+            '    os_command_arg(cmd, "a b;$(x)");\n'
+            '    let rc: int = proc_run_cmd(cmd);\n'
+            '    os_command_free(cmd);\n'
+            '    println(rc);\n'
+            '    println(proc_output());\n'
+            f'    let bad: int = os_command("echo hi; touch {marker}");\n'
+            '    println(proc_run_cmd(bad));\n'
+            '    os_command_free(bad);\n'
+            '    return 0;\n'
+            '}\n')
+        result = self.compile()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = subprocess.run([str(self.root / 'hello world')], capture_output=True,
+                             text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, '0\na b;$(x)|\n127\n')
+        self.assertEqual(run.stderr, '')
+        self.assertFalse(marker.exists())
+
     def test_input_alias_cannot_be_overwritten(self):
         original = self.source.read_bytes()
         alias = self.root / 'alias.c'
