@@ -1,6 +1,7 @@
 """Verify the native compiler's default output and relocatable install layout."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import shutil
@@ -44,6 +45,22 @@ class DriverTest(unittest.TestCase):
         result = self.compile(env={**os.environ, 'FORGE_ROOT': str(self.root / 'missing')})
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_symbols_json_reports_output_errors_without_affecting_check(self):
+        result = self.compile('--symbols-json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [{'kind': 'native', 'name': 'main'}])
+
+        checked = self.compile('--check')
+        self.assertEqual((checked.returncode, checked.stdout), (0, ''), checked.stderr)
+
+        blocked = self.root / 'read only stdout'
+        blocked.write_bytes(b'')
+        with blocked.open('rb') as stdout:
+            failed = subprocess.run([config.forge, self.source, '--symbols-json'], stdout=stdout,
+                                    stderr=subprocess.PIPE, text=True, timeout=30)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('failed to write document symbols', failed.stderr)
+
     def sdk_libraries(self):
         directory = self.root / 'installed libraries'
         directory.mkdir()
@@ -67,7 +84,8 @@ class DriverTest(unittest.TestCase):
         (libs / 'forge.link').write_bytes((comment + '\r\n-lm -lm\r\n' + str(archive)).encode())
         self.source.write_text('extern fn sdk_value(): int; native main { println(sdk_value()); return 0; }')
         exe = self.root / ('linked.exe' if os.name == 'nt' else 'linked')
-        result = self.compile('--lib-dir', str(libs), '-o', str(exe))
+        result = self.compile('--lib-dir', str(libs), '--forge-root', str(config.root.resolve()),
+                              '-o', str(exe))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(subprocess.check_output([str(exe)], text=True), '42\n')
         archive.unlink()

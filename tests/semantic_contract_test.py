@@ -81,10 +81,25 @@ class SemanticContractTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.check(source, 'duplicate declaration', target='x')
 
+    def test_duplicate_name_in_large_nested_scope(self) -> None:
+        declarations = ''.join(f'let v{i}:int={i};' for i in range(72))
+        prefix = 'native main {' + declarations + '{let v0:int=7;'
+        self.check(prefix + '} {let v0:int=9;} println(v0);}')
+        self.check(prefix + 'let v0:int=8;}}', 'duplicate declaration', target='v0')
+
     def test_nested_shadowing_and_for_initializer_scope(self) -> None:
         self.check('fn good(x:int):int{{let x:int=2;println(x);}return x;}'
                    'native main{let x:int=0;for(let x:int=0;x<1;x=x+1)'
                    '{let x:int=2;println(x);}return good(x);}')
+
+    def test_branch_initialization_survives_scope_growth_and_reuse(self) -> None:
+        inner = ''.join(f'let temp{i}:int={i};' for i in range(96))
+        body = ('fn choose(flag:int):int{let result:int;'
+                f'if(flag){{{inner}result=temp95;}}else{{ELSE}}'
+                'return result;}native main{return choose(1);}')
+        self.check(body.replace('ELSE', 'result=3;'))
+        self.check(body.replace('ELSE', 'let result:int=3;'), 'uninitialized value')
+        self.check(body.replace('ELSE', 'let temp0:int;result=temp0;'), 'uninitialized value')
 
     def test_opaque_extern_callback_forwarding_is_preserved(self) -> None:
         self.check('extern fn consume(cb:int):int;'
@@ -137,13 +152,47 @@ class SemanticContractTests(unittest.TestCase):
                    'native main{let result:int=thread_spawn_indexed(worker,1);return 0;}',
                    'type mismatch')
 
+    def record_lookup_prefixes(self, records: str):
+        yield records
+        filler = ''.join(f'struct P{i}{{v:bool;}}' for i in range(40))
+        # Repeated first-record lookups promote the index before the query under test.
+        warm = ''.join(f'fn warm{i}(p:P0):bool{{return p.v;}}' for i in range(8))
+        yield records + filler + warm
+
+    def test_field_lookup_uses_last_match_across_duplicate_records(self) -> None:
+        # Baseline: every same-named record is scanned and the last matching field wins.
+        cases = (
+            ('struct R{v:int;v:string;}', 'string', 'int'),
+            ('struct R{v:int;}struct R{v:string;}', 'string', 'int'),
+            ('struct R{v:string;}struct R{w:int;}', 'string', 'int'),
+            ('struct R{v:int;v:bool;}struct R{v:string;w:int;}struct R{w:int;}',
+             'string', 'bool'),
+            ('struct R{v:string;}struct Other{v:int;}struct R{w:int;}', 'string', 'int'),
+        )
+        for records, accepted, rejected in cases:
+            for prefix in self.record_lookup_prefixes(records):
+                with self.subTest(records=records, promoted=prefix != records):
+                    self.check(f'{prefix}fn f(r:R):{accepted}{{return r.v;}}native main{{return 0;}}')
+                    self.check(f'{prefix}fn f(r:R):{rejected}{{return r.v;}}native main{{return 0;}}',
+                               'type mismatch')
+
+    def test_field_lookup_rejects_absent_fields_and_records(self) -> None:
+        records = 'struct R{v:int;}struct R{w:int;}'
+        for prefix in self.record_lookup_prefixes(records):
+            with self.subTest(promoted=prefix != records):
+                self.check(prefix +
+                           'fn f(r:R):int{return r.absent;}native main{return 0;}',
+                           'unknown field', target='absent')
+                self.check(prefix + 'fn f(r:Missing):int{return r.gone;}native main{return 0;}',
+                           'unknown field', target='gone')
+
     def test_every_sdk_mapping_has_an_authoritative_checked_signature(self) -> None:
         registry = (Path(__file__).resolve().parents[1] / 'compiler/mod_registry.c').read_text()
         sdk = Path(config.root) if config.root else Path(config.forge).resolve().parents[1]
         headers = '\n'.join(path.read_text() for path in (sdk / 'include').rglob('*.h'))
         headers = re.sub(r'/\*.*?\*/', '', headers, flags=re.DOTALL)
-        rows = re.findall(r'\{"(\w+)", "(\w+)", "([visfp]+)"\}', registry)
-        self.assertEqual(len(rows), len(re.findall(r'\{"\w+", "\w+"', registry)))
+        rows = re.findall(r'STD_FN\("(\w+)", "(\w+)", "([visfp]+)"\)', registry)
+        self.assertEqual(len(rows), len(re.findall(r'^\s*STD_FN\(', registry, re.MULTILINE)))
         self.assertGreater(len(rows), 150)
 
         def kind(declaration: str) -> str:
@@ -159,6 +208,7 @@ class SemanticContractTests(unittest.TestCase):
 
         modules = dict(re.findall(
             r'\.name = \{ "(\w+)", \d+ \}.*?\.fns = (\w+)', registry))
+        calls = []
         for module, array in modules.items():
             array_body = registry.split(f'{array}[] = {{', 1)[1].split('};', 1)[0]
             for name, symbol, signature in rows:
@@ -175,6 +225,7 @@ class SemanticContractTests(unittest.TestCase):
                     self.assertEqual(signature, kind(declaration[1]) + ''.join(map(kind, arguments)))
                     values = {'i': '1', 'f': '1.0', 's': '"x"', 'p': 'pointer()'}
                     args = [values[code] for code in signature[1:]]
+                    calls.append(f'{name}({",".join(args)});')
                     prefix = f'import {module}; extern fn pointer():ptr; native main{{'
                     self.check(prefix + f'{name}({",".join(args)});return 0;}}')
                     self.check(prefix + f'{name}({",".join([*args,"1"])});return 0;}}',
@@ -184,6 +235,9 @@ class SemanticContractTests(unittest.TestCase):
                         invalid[index] = '1' if code == 's' else '"wrong"'
                         self.check(prefix + f'{name}({",".join(invalid)});return 0;}}',
                                    'type mismatch')
+        self.assertEqual(len(calls), len(rows))
+        imports = ''.join(f'import {module};' for module in modules)
+        self.check(imports + 'extern fn pointer():ptr; native main{' + ''.join(calls * 2) + '}')
 
 
 if __name__ == '__main__':

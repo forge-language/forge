@@ -167,7 +167,7 @@ static int exec_argv(Argv *a) {
 #endif
 }
 
-static int compile_c_source(Program *prog, const char *obj_path, const ForgeDriverConfig *cfg,
+static int compile_c_source(Program *prog, const char *obj_path, const ForgeDriverConfig *cfg, const char *cc,
                             void (*emit)(Program *, FILE *, const char *)) {
     char cpath[PATH_MAX];
     if (fr_make_temp_path(cpath, sizeof(cpath), "forge", ".c") != 0) {
@@ -185,7 +185,7 @@ static int compile_c_source(Program *prog, const char *obj_path, const ForgeDriv
 
     Argv args;
     argv_init(&args);
-    argv_push(&args, (char *)cfg->cc);
+    argv_push(&args, (char *)cc);
     argv_push(&args, "-std=c11");
     argv_add_opt(&args, cfg->opt_level > 0 ? cfg->opt_level : 3);
     if (cfg->opt_level > 0 && getenv("FORGE_ENABLE_LTO")) argv_add_lto(&args);
@@ -282,10 +282,10 @@ static int argv_add_link_extras(Argv *a, const char *lib_dir) {
 }
 
 static int link_object(const Program *prog, const char *obj_path, const char *output_path,
-                       const ForgeDriverConfig *cfg) {
+                       const ForgeDriverConfig *cfg, const char *cc) {
     Argv args;
     argv_init(&args);
-    argv_push(&args, (char *)cfg->cc);
+    argv_push(&args, (char *)cc);
     argv_push(&args, (char *)obj_path);
     argv_push(&args, "-o");
     argv_push(&args, (char *)output_path);
@@ -358,9 +358,12 @@ static const char *detect_default_cc(void) {
     return "cc";
 }
 
+static const char *driver_cc(const ForgeDriverConfig *cfg) {
+    return cfg->cc ? cfg->cc : detect_default_cc();
+}
+
 void forge_driver_config_init(ForgeDriverConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
-    cfg->cc = detect_default_cc();
     cfg->opt_level = 3;
 }
 
@@ -465,12 +468,13 @@ int forge_driver_compile_program(Program *prog, const char *output_path, const F
     char obj_path[PATH_MAX];
     if (fr_make_temp_path(obj_path, sizeof(obj_path), "forge", ".o") != 0) return 1;
 
-    int rc = compile_c_source(prog, obj_path, cfg, emit_program);
+    const char *cc = driver_cc(cfg);
+    int rc = compile_c_source(prog, obj_path, cfg, cc, emit_program);
     if (rc) {
         remove(obj_path);
         return rc;
     }
-    rc = link_object(prog, obj_path, output_path, cfg);
+    rc = link_object(prog, obj_path, output_path, cfg, cc);
     if (!cfg->keep_intermediate) remove(obj_path);
     return rc;
 }
@@ -511,7 +515,7 @@ int forge_driver_compile_library(Program *prog, const char *output_a, const char
     char obj_path[PATH_MAX];
     if (fr_make_temp_path(obj_path, sizeof(obj_path), "forge-lib", ".o") != 0) return 1;
 
-    int rc = compile_c_source(prog, obj_path, cfg, emit_library_c);
+    int rc = compile_c_source(prog, obj_path, cfg, driver_cc(cfg), emit_library_c);
     if (rc) {
         remove(obj_path);
         return rc;

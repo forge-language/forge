@@ -3,11 +3,6 @@
 
 #include "ast.h"
 
-typedef struct {
-    FnDecl *function;
-    size_t ordinal;
-} ForgeFunctionEntry;
-
 /* Borrows an immutable owner array and its names for a single compiler pass.
  * Sort an auxiliary array, never the AST: declaration order affects resolution,
  * diagnostics and emission. Small owners stay linear; others spend a bounded
@@ -15,7 +10,7 @@ typedef struct {
  * concurrent readers or a global cache. Unqueried owners never allocate. */
 typedef struct {
     FnDecl *functions;
-    ForgeFunctionEntry *entries;
+    FnDecl **entries;
     size_t count;
     size_t probes_left;
 } ForgeFunctionIndex;
@@ -27,9 +22,11 @@ static inline int forge_function_name_compare(ForgeStr a, ForgeStr b) {
 }
 
 static inline int forge_function_entry_compare(const void *a, const void *b) {
-    const ForgeFunctionEntry *left = a, *right = b;
-    int order = forge_function_name_compare(left->function->name, right->function->name);
-    return order ? order : (left->ordinal > right->ordinal) - (left->ordinal < right->ordinal);
+    const FnDecl *left = *(FnDecl *const *)a;
+    const FnDecl *right = *(FnDecl *const *)b;
+    int order = forge_function_name_compare(left->name, right->name);
+    /* Both pointers belong to the same declaration array, in source order. */
+    return order ? order : (left > right) - (left < right);
 }
 
 static inline ForgeFunctionIndex forge_function_index_build(FnDecl *functions, size_t count) {
@@ -55,19 +52,19 @@ static inline FnDecl *forge_function_index_get(ForgeFunctionIndex *index, ForgeS
         if (i == index->count) return NULL;
         index->entries = forge_calloc_array(index->count, sizeof(*index->entries));
         for (i = 0; i < index->count; i++)
-            index->entries[i] = (ForgeFunctionEntry){&index->functions[i], i};
+            index->entries[i] = &index->functions[i];
         qsort(index->entries, index->count, sizeof(*index->entries), forge_function_entry_compare);
     }
     size_t low = 0, high = index->count;
     while (low < high) {
         size_t middle = low + (high - low) / 2;
-        int order = forge_function_name_compare(index->entries[middle].function->name, name);
+        int order = forge_function_name_compare(index->entries[middle]->name, name);
         if (order < 0) low = middle + 1;
         else high = middle;
     }
     /* Lower bound retains the first declaration even for duplicate names. */
-    return low < index->count && forge_str_eq(index->entries[low].function->name, name)
-        ? index->entries[low].function : NULL;
+    return low < index->count && forge_str_eq(index->entries[low]->name, name)
+        ? index->entries[low] : NULL;
 }
 
 static inline void forge_function_index_free(ForgeFunctionIndex *index) {

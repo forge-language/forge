@@ -45,8 +45,21 @@ int main(void) {
     size_t outer = s.count;
     for (unsigned i = 0; i < 48; i++) push(&s, forge_str(colliders[i]), 1000+i);
     for (unsigned i = 0; i < 48; i++) query(&s, forge_str(colliders[i]));
+    assert(s.index.active);
+    /* The inner layer shadows every collider in the same chain. The bound
+     * includes its first slot and excludes the immediately preceding one. */
+    assert(forge_local_find_since(&s.index, s.items, s.count, sizeof(*s.items),
+                                  forge_str(colliders[0]), outer) == outer);
+    assert(forge_local_find_since(&s.index, s.items, s.count, sizeof(*s.items),
+                                  forge_str(colliders[0]), outer + 1) == SIZE_MAX);
     pop(&s, outer);
     for (unsigned i = 0; i < 48; i++) query(&s, forge_str(colliders[i]));
+    /* These distinct names share the cached 32-bit FNV hash. */
+    ForgeStr left = forge_str("XsrjWcGfrXxD"), right = forge_str("cDXVOHOtcsEr");
+    push(&s, left, 1); push(&s, right, 2);
+    query(&s, left); query(&s, right);
+    pop(&s, outer + 1);
+    query(&s, left); query(&s, right);
     pop(&s, 0);
 
     /* Repeated scopes, slot reuse, growth and flow-state changes. No query is

@@ -8,7 +8,7 @@ to compile itself. It is not a generated copy of `compiler/`.
 | Functions/region | Purpose |
 | --- | --- |
 | `skip_ws`, `matching_delimiter`, `find_stmt_end` | Shared string/comment-aware scans |
-| `map_ident`, `compile_expr`, `compile_block` | Runtime naming and expression/statement emission |
+| `map_ident`, `compile_expr`, `append_block` | Runtime naming and expression/statement emission |
 | `compile_source_to` | Header, declarations, functions and main output |
 | `validate_bytes`, `validate_source`, `validate_semantics` | Rejection before writing C |
 | `build_native`, `native main` | CLI, SDK discovery and host compiler argv |

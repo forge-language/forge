@@ -26,10 +26,24 @@ if(NOT DEFINED FORGE_CC_ARGS)
     set(FORGE_CC_ARGS "")
 endif()
 
+# A custom target in DEPENDS only establishes build order. Also depend on
+# both files when a consumer names a Forge library's generation target.
+# Resolve the target during generation so libraries can be declared later.
+function(_forge_library_dependencies out)
+    set(dependencies ${ARGN})
+    foreach(dep IN LISTS ARGN)
+        if(dep MATCHES "^forge_lib_[-+.A-Za-z0-9_]+$")
+            list(APPEND dependencies "$<$<TARGET_EXISTS:${dep}>:$<TARGET_PROPERTY:${dep},FORGE_LIBRARY_OUTPUTS>>")
+        endif()
+    endforeach()
+    set(${out} "${dependencies}" PARENT_SCOPE)
+endfunction()
+
 function(forge_add_library NAME SOURCE)
     # Optional: EXTRA_ARGS <forge CLI flags...> (e.g. -I dir -l other_lib)
     #           EXTRA_DEPENDS <extra build-order dependencies...>
     cmake_parse_arguments(FAL "" "" "EXTRA_ARGS;EXTRA_DEPENDS" ${ARGN})
+    _forge_library_dependencies(extra_deps ${FAL_EXTRA_DEPENDS})
 
     set(gen_a "${CMAKE_BINARY_DIR}/lib/libforge_${NAME}.a")
     set(gen_h "${CMAKE_BINARY_DIR}/generated/libs/${NAME}.h")
@@ -47,12 +61,13 @@ function(forge_add_library NAME SOURCE)
             ${FORGE_CC_ARGS}
             --forge-root "${FORGE_ROOT_DIR}" --lib-dir "${FORGE_LIB_DIR}"
             ${FAL_EXTRA_ARGS}
-        DEPENDS ${FORGE_BUILD_DEPS} "${SOURCE}" ${FAL_EXTRA_DEPENDS}
+        DEPENDS ${FORGE_BUILD_DEPS} "${SOURCE}" ${extra_deps}
         COMMENT "Compiling Forge library ${NAME}"
         VERBATIM
     )
 
     add_custom_target(forge_lib_${NAME} DEPENDS "${gen_a}" "${gen_h}")
+    set_property(TARGET forge_lib_${NAME} PROPERTY FORGE_LIBRARY_OUTPUTS "${gen_a};${gen_h}")
 
     add_library(${NAME} STATIC IMPORTED GLOBAL)
     add_dependencies(${NAME} forge_lib_${NAME})
@@ -67,6 +82,7 @@ function(forge_add_executable NAME SOURCE)
     # Optional: EXTRA_ARGS <forge CLI flags...> (e.g. -I dir -l other_lib)
     #           EXTRA_DEPENDS <extra build-order dependencies...>
     cmake_parse_arguments(FAE "" "" "EXTRA_ARGS;EXTRA_DEPENDS" ${ARGN})
+    _forge_library_dependencies(extra_deps ${FAE_EXTRA_DEPENDS})
 
     set(gen_bin "${CMAKE_BINARY_DIR}/bin/${NAME}${CMAKE_EXECUTABLE_SUFFIX}")
 
@@ -86,7 +102,7 @@ function(forge_add_executable NAME SOURCE)
             # FORGE_LIB_DIR is an installed prefix out-of-tree).
             -L "${CMAKE_BINARY_DIR}/lib"
             ${FAE_EXTRA_ARGS}
-        DEPENDS ${FORGE_BUILD_DEPS} "${SOURCE}" ${FAE_EXTRA_DEPENDS}
+        DEPENDS ${FORGE_BUILD_DEPS} "${SOURCE}" ${extra_deps}
         COMMENT "Compiling ${NAME}.fg to native binary"
         VERBATIM
     )

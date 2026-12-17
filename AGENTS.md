@@ -44,8 +44,8 @@ Moved compiler studies live in `../forge-benchmarks/docs/compiler/`.
 
 ## Code map
 
-`main` parses, loads modules, checks semantics and optimizes before selecting
-check-only, symbols, library, C/native or JS output. `--check` includes optimization.
+`main` parses, loads modules and checks semantics before listing document
+symbols. Check-only, library, C/native and JS modes also run optimization.
 
 | Symbol | Location | Role |
 | --- | --- | --- |

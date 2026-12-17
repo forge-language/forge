@@ -9,6 +9,94 @@ FORGE = pathlib.Path(sys.argv.pop(1)).resolve()
 
 
 class ModuleMergeTest(unittest.TestCase):
+    def test_qualified_library_calls_preserve_same_named_source_precedence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            entry = root / 'library.fg'
+            generated = root / 'library.c'
+            (root / 'named.fg').write_text('fn value():int{return 31;}')
+            library = ('library named {export fn value():int{return 73;}'
+                       'export fn self():int{return named.value();}}')
+            for imports, call in [('', 'frlib_named_value'), ('import "named.fg";', 'frmod_named_value')]:
+                with self.subTest(imports=imports):
+                    entry.write_text(imports + library)
+                    subprocess.run([FORGE, '--lib', entry, '--emit-c', '-o', generated,
+                                    '--header', root / 'library.h'], check=True, timeout=10)
+                    self.assertIn('return ' + call + '();', generated.read_text())
+
+    def test_symbols_mode_checks_bodies_and_takes_precedence_over_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            source = root / 'main.fg'
+            (root / 'helper.fg').write_text('fn twice(n:int):int{return n*2;}')
+            source.write_text('import helper;const N=3*4;native main{println(helper.twice(N));}')
+            output = root / 'unused.c'
+            command = [FORGE, source, '--symbols-json', '--check', '--emit-c', '-o', output,
+                       '--diagnostics-json']
+            result = subprocess.run(command, check=True, capture_output=True, timeout=10)
+            self.assertEqual(json.loads(result.stdout), [
+                {'kind': 'const', 'name': 'N'}, {'kind': 'native', 'name': 'main'},
+                {'kind': 'function', 'name': 'twice', 'container': 'helper'},
+            ])
+            (root / 'helper.fg').write_text('fn twice(n:int):int{return missing;}')
+            result = subprocess.run(command, capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b'')
+            self.assertEqual(json.loads(result.stderr)['phase'], 'semantic')
+            self.assertFalse(output.exists())
+
+    def test_transitive_imports_keep_first_merge_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / 'libforge_opaque.a').write_bytes(b'!<arch>\n')
+            modules = [f'unit{i}' for i in range(64)]
+            for module in modules:
+                (root / f'{module}.fg').write_text('import time;import strings;import opaque;import fs;')
+            source = root / 'main.fg'
+            source.write_text('import time;import time;' + ''.join(f'import {m};' for m in modules)
+                              + 'native main{}')
+            out = root / 'main.c'
+            subprocess.run([FORGE, source, '--lib-dir', root, '--emit-c', '-o', out],
+                           check=True, timeout=20)
+            headers = ['#include "forge/time.h"', '#include "forge/string.h"',
+                       '#include "opaque.h"', '#include "forge/fs.h"']
+            self.assertEqual([line for line in out.read_text().splitlines() if line in headers],
+                             [headers[0], *headers])
+
+    def test_alternating_namespaces_keep_their_signatures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / 'left.fg').write_text('fn value():int{return 1;}')
+            (root / 'right.fg').write_text('fn value():string{return "two";}')
+            source = root / 'main.fg'
+            source.write_text('import left;import right;native main{let a:int=left.value();'
+                              'let b:string=right.value();a=left.value();b=right.value();}')
+            subprocess.run([FORGE, source, '--check'], check=True, timeout=10)
+
+    def test_ordinary_import_after_explicit_source_still_checks_for_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / 'vendor').mkdir()
+            (root / 'vendor/leaf.fg').write_text('fn chosen():int{return 3;}')
+            (root / 'leaf.fg').write_text('fn other():int{return 8;}')
+            (root / 'first.fg').write_text('import "vendor/leaf.fg";')
+            (root / 'second.fg').write_text('import leaf;import leaf;')
+            entry = root / 'main.fg'
+            entry.write_text('import first;import second;native main{return leaf.chosen();}')
+            archive = root / 'libforge_leaf.a'
+            archive.write_bytes(b'!<arch>\n')
+            out = root / 'main.c'
+            command = [FORGE, entry, '--lib-dir', root, '--emit-c', '-o', out]
+            subprocess.run(command, check=True, timeout=10)
+            generated = out.read_text()
+            self.assertIn('frmod_leaf_chosen()', generated)
+            self.assertNotIn('#include "leaf.h"', generated)
+
+            archive.unlink()
+            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("conflicting paths for module 'leaf'", result.stderr)
+
     def test_transitive_quoted_module_keeps_its_namespace(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -26,6 +114,25 @@ class ModuleMergeTest(unittest.TestCase):
             subprocess.run([FORGE, source, '-o', binary, '--forge-root', FORGE.parent.parent],
                            check=True, timeout=30)
             self.assertEqual(subprocess.check_output([binary], timeout=10), b'84\n')
+
+    def test_nested_name_precedes_flat_name_in_a_later_include_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            first, second = root / 'first', root / 'second'
+            (first / 'packet').mkdir(parents=True)
+            second.mkdir()
+            (first / 'packet' / 'packet.fg').write_text('fn early_nested():int{return 1;}')
+            (second / 'packet.fg').write_text('fn late_flat():int{return 2;}')
+            source = root / 'main.fg'
+            source.write_text('import packet;native main{}')
+            for expected in ('early_nested', 'early_flat'):
+                if expected == 'early_flat':
+                    (first / 'packet.fg').write_text('fn early_flat():int{return 3;}')
+                result = subprocess.run([FORGE, source, '-I', str(first) + '/', '-I', second,
+                                         '--symbols-json'], capture_output=True, text=True,
+                                        check=True, timeout=20)
+                names = [s['name'] for s in json.loads(result.stdout) if s.get('container') == 'packet']
+                self.assertEqual(names, [expected])
 
     def test_conflicting_module_paths_are_reported_even_during_loading(self):
         with tempfile.TemporaryDirectory() as directory:

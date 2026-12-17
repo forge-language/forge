@@ -3,20 +3,24 @@
 
 static void print_str(FILE *out, ForgeStr s) {
     fputc('"', out);
-    for (size_t i = 0; i < s.len; i++) {
-        char c = s.data[i];
-        if (c == '"' || c == '\\') fputc('\\', out);
-        fputc(c, out);
+    size_t start = 0;
+    for (size_t i = 0; i < s.len; ++i) {
+        if (s.data[i] == '"' || s.data[i] == '\\') {
+            fwrite(s.data + start, 1, i - start, out);
+            fputc('\\', out);
+            start = i;
+        }
     }
+    if (start < s.len) fwrite(s.data + start, 1, s.len - start, out);
     fputc('"', out);
 }
 
 static void emit_symbol(FILE *out, bool *first, const char *kind, ForgeStr name) {
     if (!*first) fputs(",", out);
     *first = false;
-    fputs("\n  {\"kind\":", out);
-    print_str(out, forge_str(kind));
-    fputs(",\"name\":", out);
+    fputs("\n  {\"kind\":\"", out);
+    fputs(kind, out);
+    fputs("\",\"name\":", out);
     print_str(out, name);
     fputs("}", out);
 }

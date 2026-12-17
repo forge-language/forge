@@ -18,7 +18,117 @@ static void check_name(ForgeStr name, const char *prefix, size_t index) {
     snprintf(expected, sizeof(expected), "%s%zu", prefix, index);
     CHECK(forge_str_eq(name, forge_str(expected)));
 }
+
+static void check_buffered_token_matches(void) {
+    const char input[] = "id\n+=42";
+    Lexer lx;
+    lexer_init(&lx, input, sizeof(input) - 1);
+    CHECK(lexer_peek_kind(&lx) == TOK_IDENT);
+    CHECK(lexer_match(&lx, TOK_IDENT));
+    CHECK(!lexer_match(&lx, TOK_EQ));
+    CHECK(lx.last.kind == TOK_IDENT && lx.last.end == 2);
+    CHECK(lexer_peek_kind(&lx) == TOK_PLUSEQ && lexer_peek(&lx).start == 3);
+    CHECK(lexer_match(&lx, TOK_PLUSEQ) && lx.last.line == 2);
+    CHECK(lexer_next(&lx).int_val == 42);
+    CHECK(lexer_peek_kind(&lx) == TOK_EOF && lexer_match(&lx, TOK_EOF));
+}
+
+static void check_numeric_tokens(void) {
+    Lexer lx;
+    const char integer[] = {'1', '2', '3', '4'};
+    lexer_init(&lx, integer, 3);
+    Token number = lexer_next(&lx);
+    CHECK(number.kind == TOK_INT && number.int_val == 123);
+    CHECK(number.lexeme.data == integer && number.start == 0 && number.end == 3);
+    CHECK(lexer_next(&lx).kind == TOK_EOF);
+
+    const char fraction[] = {'1', '.', '2', '5', 'e', '2'};
+    lexer_init(&lx, fraction, 4);
+    number = lexer_next(&lx);
+    CHECK(number.kind == TOK_FLOAT && number.float_val == 1.25);
+    CHECK(number.lexeme.len == 4 && lexer_next(&lx).kind == TOK_EOF);
+
+    char padded[96];
+    memset(padded, '0', sizeof(padded));
+    memcpy(padded + 75, "9223372036854775807", 19);
+    lexer_init(&lx, padded, 94);
+    number = lexer_next(&lx);
+    CHECK(number.kind == TOK_INT && number.int_val == INT64_MAX);
+    memcpy(padded + 75, "18446744073709551616.", 21);
+    lexer_init(&lx, padded, sizeof(padded));
+    number = lexer_next(&lx);
+    CHECK(number.kind == TOK_FLOAT && number.float_val == 0x1p64);
+}
+
+static void check_string_and_comment_positions(void) {
+    const char text[] = "//ignored\r\n \"plain\" \"a\\\nb\\\"\\0\" x//tail\n";
+    Lexer lx;
+    lexer_init(&lx, text, sizeof(text) - 2);
+    Token t = lexer_next(&lx);
+    CHECK(t.kind == TOK_STRING && t.line == 2 && t.col == 2);
+    CHECK(t.lexeme.len == 5 && memcmp(t.lexeme.data, "plain", 5) == 0);
+    free(t.lexeme.data);
+    t = lexer_next(&lx);
+    CHECK(t.kind == TOK_STRING && t.line == 2 && t.col == 10);
+    CHECK(t.lexeme.len == 5 && memcmp(t.lexeme.data, "a\nb\"\0", 5) == 0);
+    free(t.lexeme.data);
+    t = lexer_next(&lx);
+    CHECK(t.kind == TOK_IDENT && t.line == 3 && t.col == 8);
+    t = lexer_next(&lx);
+    CHECK(t.kind == TOK_EOF && t.line == 3 && t.col == 15 && t.end == sizeof(text) - 2);
+
+    const char quoted[] = {'"', '\\', '\\', '"', ' ', '"', '\\', '"', '\n', 'a', '\n', '"', 'x'};
+    lexer_init(&lx, quoted, sizeof(quoted));
+    t = lexer_next(&lx);
+    CHECK(t.kind == TOK_STRING && t.lexeme.len == 1 && t.lexeme.data[0] == '\\');
+    free(t.lexeme.data);
+    t = lexer_next(&lx);
+    CHECK(t.kind == TOK_STRING && t.lexeme.len == 4 && memcmp(t.lexeme.data, "\"\na\n", 4) == 0);
+    free(t.lexeme.data);
+    t = lexer_next(&lx);
+    CHECK(t.kind == TOK_IDENT && t.line == 3 && t.col == 2 && t.end == sizeof(quoted));
+}
+
+static void check_focus_offsets(void) {
+    SourceFile file = {0};
+    Expr e = {0};
+    Stmt stmt = {0};
+    CHECK(!expr_diagnostic_span(&e).file && !stmt_diagnostic_span(&stmt).file);
+    e.span = stmt.span = (SourceSpan){&file, 5, 12};
+    CHECK(expr_diagnostic_span(&e).start == 5 && stmt_diagnostic_span(&stmt).end == 12);
+    expr_set_focus(&e, (SourceSpan){&file, 0, 0});
+    stmt_set_focus(&stmt, (SourceSpan){&file, SIZE_MAX - 1, SIZE_MAX});
+    SourceSpan focus = expr_diagnostic_span(&e);
+    CHECK(focus.file == &file && focus.start == 0 && focus.end == 0);
+    focus = stmt_diagnostic_span(&stmt);
+    CHECK(focus.file == &file && focus.start == SIZE_MAX - 1 && focus.end == SIZE_MAX);
+
+    const char text[] = "const RESULT = 123 |> step();";
+    Lexer lexer;
+    lexer_init(&lexer, text, sizeof(text) - 1);
+    Program p = parse_program_named(&lexer, "pipe.fg");
+    Expr *call = p.consts[0].value;
+    focus = expr_diagnostic_span(call);
+    CHECK(call->kind == EXPR_CALL && call->span.start == (size_t)(strstr(text, "123") - text));
+    CHECK(focus.file == call->span.file && focus.start == (size_t)(strstr(text, "step") - text));
+    CHECK(focus.end == focus.start + 4);
+    program_free(&p);
+}
+
 int main(void) {
+    const char mixed[] = "x\r\n\xf0\x9f\x98\x80\r";
+    SourceFile file = {.text = mixed, .length = sizeof(mixed) - 1};
+    const SourcePosition expected_positions[] = {
+        {0,0}, {0,1}, {0,1}, {1,0}, {1,1}, {1,2}, {1,3}, {1,2}, {1,3}, {1,3}
+    };
+    for (size_t i = 0; i < sizeof(expected_positions) / sizeof(*expected_positions); i++) {
+        SourcePosition p = forge_source_position(&file, i);
+        CHECK(p.line == expected_positions[i].line && p.character == expected_positions[i].character);
+    }
+    check_focus_offsets();
+    check_buffered_token_matches();
+    check_numeric_tokens();
+    check_string_and_comment_positions();
     const char keyword_edges[] = "i if ifx If continu continue continues supervisor supervisors";
     const TokenKind expected[] = {
         TOK_IDENT, TOK_KW_IF, TOK_IDENT, TOK_IDENT, TOK_IDENT, TOK_KW_CONTINUE,

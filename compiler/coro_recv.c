@@ -155,8 +155,7 @@ static Block lower_statement(Stmt *s, size_t *sequence) {
     case STMT_RETURN: value = &s->as.ret; break;
     case STMT_EXPR: {
         Expr *e = s->as.expr;
-        if (e && e->kind == EXPR_CALL && forge_str_eq(e->as.call.name, forge_str("println"))
-            && forge_expr_receives(e)) {
+        if (expr_is_builtin_println(e) && forge_expr_receives(e)) {
             /* println publishes each argument before evaluating the next. */
             for (size_t i = 0; i < e->as.call.arg_count; i++) {
                 Expr **arg = forge_calloc_array(1, sizeof(*arg));
