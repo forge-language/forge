@@ -2,6 +2,7 @@
 #define FORGE_LEXER_H
 
 #include "common.h"
+#include <setjmp.h>
 
 typedef enum {
     TOK_EOF,
@@ -58,11 +59,18 @@ typedef struct {
     Token last;
     Token current;
     bool has_current;
+    jmp_buf *recovery;
 } Lexer;
 
 void lexer_init(Lexer *lx, const char *src, size_t len);
 Token lexer_next(Lexer *lx);
 Token lexer_peek(Lexer *lx);
+
+static inline TokenKind lexer_peek_kind(Lexer *lx) {
+    if (!lx->has_current) (void)lexer_peek(lx);
+    return lx->current.kind;
+}
+
 bool lexer_match(Lexer *lx, TokenKind kind);
 
 #endif

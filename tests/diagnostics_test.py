@@ -58,6 +58,49 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn('forge: location: ' + str(work / (origin or entry)), legacy.stderr)
             return diagnostic
 
+    def test_multiple_errors(self):
+        cases = [
+            ('let a:int="x"; let b:int="y"; let c:int="z";', 3, 'type mismatch'),
+            ('println(missing + missing + missing + missing + missing);', 5, 'unknown value'),
+            ('let a=; {let b= } let c=; println(absent);', 3, 'expected expression'),
+            ('println(absent);' * 101, 100, 'unknown value'),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'entry.fg'
+            for body, count, reason in cases:
+                path.write_text('native main {' + body + ' return 0;}')
+                for flags in ([], ['--diagnostics-json']):
+                    with self.subTest(reason=reason, count=count, flags=flags):
+                        result = subprocess.run([config.forge, str(path), '--check', *flags],
+                                                capture_output=True, text=True, timeout=20)
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        lines = result.stderr.splitlines()
+                        if flags:
+                            messages = [json.loads(line)['message'] for line in lines]
+                        else:
+                            self.assertEqual(len(lines), count * 2)
+                            messages = lines[::2]
+                        self.assertEqual(len(messages), count)
+                        self.assertTrue(all(reason in m for m in messages), messages)
+
+    def test_json_preserves_long_names_and_escaped_paths(self):
+        name = 'unknown_' + 'a' * 1024
+        with tempfile.TemporaryDirectory() as directory:
+            if os.name == 'posix':
+                filename = os.fsdecode(b'quote"slash\\tab\tinvalid\xff') + '한글.fg'
+                expected_path = str(Path(directory) / filename).replace('\udcff', '\ufffd')
+            else:
+                filename = 'long-name.fg'
+                expected_path = str(Path(directory) / filename)
+            path = Path(directory) / filename
+            path.write_text(f'native main {{ return {name}; }}')
+            result = subprocess.run([config.forge, str(path), '--check', '--diagnostics-json'],
+                                    capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 1)
+            diagnostic = json.loads(result.stderr.decode('utf-8'))
+            self.assertEqual(diagnostic['message'], f"unknown value '{name}'")
+            self.assertEqual(diagnostic['file'], expected_path)
+
     def test_repeated_identifier_not_comment_or_string_or_parameter(self):
         text = '''// missing is mentioned here
 const NOTE = "missing";
@@ -233,6 +276,11 @@ native main { return pick("bad"); }
 int main(int argc,char **argv) {
     if(argc>1) {
         forge_set_diagnostics_json(true);
+        if (strcmp(argv[1], "split-scalar") == 0) {
+            SourceFile file = {.path="split.fg", .text="\xf0\x9f\x98\x80", .length=4};
+            forge_source_diagnostic((SourceSpan){&file, 1, 4}, "lex", "split scalar", "split scalar");
+            return 0;
+        }
         Program p={0};p.const_count=1;p.consts=calloc(1,sizeof(*p.consts));
         p.consts[0].value=expr_ident(forge_str("unknown"));forge_check_program(&p);return 2;
     }
@@ -261,6 +309,11 @@ int main(int argc,char **argv) {
             diagnostic = json.loads(result.stderr)
             self.assertIsNone(diagnostic['file'])
             self.assertIsNone(diagnostic['range'])
+            result = subprocess.run([str(binary), 'split-scalar'], capture_output=True,
+                                    text=True, check=True, timeout=20)
+            self.assertEqual(json.loads(result.stderr)['range'], {
+                'start': {'line': 0, 'character': 1}, 'end': {'line': 0, 'character': 2},
+            })
 
 
 if __name__ == '__main__':

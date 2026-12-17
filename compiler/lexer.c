@@ -19,6 +19,10 @@ static Token make_token(Lexer *lx, TokenKind kind, ForgeStr lexeme) {
 [[noreturn]] static void lexer_error(Lexer *lx, const char *message, const char *legacy) {
     SourceSpan span = {lx->source, lx->token_start, lx->pos};
     forge_source_diagnostic(span, "lex", message, legacy);
+    if (lx->recovery && forge_diagnostic_count()) {
+        lx->pos = lx->len;
+        longjmp(*lx->recovery, 1);
+    }
     exit(1);
 }
 
@@ -26,8 +30,9 @@ static void skip_ws(Lexer *lx) {
     while (lx->pos < lx->len) {
         char c = lx->src[lx->pos];
         if (c == ' ' || c == '\t' || c == '\r') {
-            lx->pos++;
-            lx->col++;
+            size_t start = lx->pos++;
+            while (lx->pos < lx->len && lx->src[lx->pos] == c) ++lx->pos;
+            lx->col += lx->pos - start;
         } else if (c == '\n') {
             lx->pos++;
             lx->line++;
@@ -35,9 +40,13 @@ static void skip_ws(Lexer *lx) {
         } else if (c == '/' && lx->pos + 1 < lx->len && lx->src[lx->pos + 1] == '/') {
             lx->pos += 2;
             lx->col += 2;
-            while (lx->pos < lx->len && lx->src[lx->pos] != '\n') {
-                lx->pos++;
-                lx->col++;
+            if (lx->pos < lx->len && lx->src[lx->pos] != '\n') {
+                const char *text = lx->src + lx->pos;
+                size_t remaining = lx->len - lx->pos;
+                const char *newline = memchr(text, '\n', remaining);
+                size_t bytes = newline ? (size_t)(newline - text) : remaining;
+                lx->pos += bytes;
+                lx->col += bytes;
             }
         } else {
             break;
@@ -112,6 +121,7 @@ static TokenKind keyword_kind(ForgeStr s) {
 void lexer_init(Lexer *lx, const char *src, size_t len) {
     lx->src = src;
     lx->source = NULL;
+    lx->recovery = NULL;
     lx->pos = 0;
     lx->len = len;
     lx->line = 1;
@@ -119,6 +129,37 @@ void lexer_init(Lexer *lx, const char *src, size_t len) {
     lx->has_current = false;
     lx->token_start = 0;
     lx->last = (Token){0};
+}
+
+static bool decimal_int(ForgeStr digits, int64_t *result) {
+    while (digits.len > 19 && *digits.data == '0') {
+        digits.data++;
+        digits.len--;
+    }
+    if (digits.len > 19) return false;
+    uint64_t value = 0;
+    for (size_t i = 0; i < digits.len; i++)
+        value = value * 10 + (unsigned)(digits.data[i] - '0');
+    if (value > INT64_MAX) return false;
+    *result = (int64_t)value;
+    return true;
+}
+
+static bool decimal_float(ForgeStr lex, double *result) {
+    char small[64];
+    char *buf = small;
+    if (lex.len < sizeof(small)) {
+        memcpy(small, lex.data, lex.len);
+        small[lex.len] = '\0';
+    } else {
+        buf = forge_strdup(lex);
+        if (!buf) forge_die("out of memory");
+    }
+    errno = 0;
+    *result = strtod(buf, NULL);
+    bool valid = errno != ERANGE && isfinite(*result);
+    if (buf != small) free(buf);
+    return valid;
 }
 
 static Token read_number(Lexer *lx) {
@@ -139,17 +180,11 @@ static Token read_number(Lexer *lx) {
         }
     }
     ForgeStr lex = { (char *)lx->src + start, lx->pos - start };
-    char *buf = forge_strdup(lex);
-    if (!buf) forge_die("out of memory");
     Token t = make_token(lx, is_float ? TOK_FLOAT : TOK_INT, lex);
     t.line = lx->line;
     t.col = col;
-    errno = 0;
-    if (is_float) t.float_val = strtod(buf, NULL);
-    else t.int_val = strtoll(buf, NULL, 10);
-    bool out_of_range = errno == ERANGE || (is_float && !isfinite(t.float_val));
-    free(buf);
-    if (out_of_range) {
+    bool valid = is_float ? decimal_float(lex, &t.float_val) : decimal_int(lex, &t.int_val);
+    if (!valid) {
         char legacy[128];
         snprintf(legacy, sizeof(legacy), "forge:%zu:%zu: numeric literal out of range", t.line, t.col);
         lexer_error(lx, "numeric literal out of range", legacy);
@@ -176,24 +211,35 @@ static char decode_escape(char c) {
 
 static Token read_string(Lexer *lx) {
     size_t line = lx->line, col = lx->col;
-    lx->pos++;
-    lx->col++;
-    size_t start = lx->pos;
-    while (lx->pos < lx->len && lx->src[lx->pos] != '"') {
-        if (lx->src[lx->pos] == '\\' && lx->pos + 1 < lx->len) {
-            lx->pos++;
-            lx->col++;
+    size_t start = lx->pos + 1;
+    const char *raw = lx->src + start;
+    const char *quote = memchr(raw, '"', lx->len - start);
+    size_t end = quote ? (size_t)(quote - lx->src) : lx->len;
+    const char *slash = memchr(raw, '\\', end - start);
+    /* Backslashes before the first quote can either escape it or form pairs. */
+    if (quote && slash && quote[-1] == '\\') {
+        end = (size_t)(slash - lx->src);
+        while (end < lx->len && lx->src[end] != '"') {
+            if (lx->src[end++] == '\\' && end < lx->len) ++end;
         }
-        if (lx->src[lx->pos] == '\n') {
-            lx->line++;
-            lx->col = 1;
-        } else {
-            lx->col++;
-        }
-        lx->pos++;
     }
-    if (lx->pos >= lx->len) lexer_error(lx, "unterminated string", "forge: fatal: unterminated string");
-    size_t raw_len = lx->pos - start;
+    lx->pos = end;
+    if (end == lx->len) lexer_error(lx, "unterminated string", "forge: fatal: unterminated string");
+
+    size_t line_start = start;
+    const char *newline = memchr(raw, '\n', end - start);
+    if (newline) {
+        const size_t chunk = 64;
+        size_t lines = 1;
+        line_start = end;
+        while (line_start - start >= chunk &&
+               !memchr(lx->src + line_start - chunk, '\n', chunk)) line_start -= chunk;
+        while (lx->src[line_start - 1] != '\n') --line_start;
+        for (const char *p = newline + 1; p < lx->src + line_start; ++p) lines += *p == '\n';
+        lx->line += lines;
+    }
+    lx->col = (line_start == start ? col + 1 : 1) + (end - line_start);
+    size_t raw_len = end - start;
     /* Always copy the decoded bytes into memory owned by the AST. Consumers
      * (codegen) re-escape on emit, so keeping "\n" verbatim here would produce
      * a literal backslash-n in the output instead of a newline. A stable heap
@@ -201,12 +247,13 @@ static Token read_string(Lexer *lx) {
      * guessing whether its bytes point into the source text. */
     char *buf = (char *)malloc(raw_len + 1);
     if (!buf) forge_die("out of memory");
-    size_t out_len = 0;
-    for (size_t i = 0; i < raw_len; i++) {
-        char c = lx->src[start + i];
-        if (c == '\\' && i + 1 < raw_len) {
+    size_t out_len = slash ? (size_t)(slash - raw) : raw_len;
+    memcpy(buf, raw, out_len);
+    for (size_t i = out_len; i < raw_len; i++) {
+        char c = raw[i];
+        if (c == '\\') {
             i++;
-            buf[out_len++] = decode_escape(lx->src[start + i]);
+            buf[out_len++] = decode_escape(raw[i]);
         } else {
             buf[out_len++] = c;
         }
@@ -224,10 +271,10 @@ static Token read_string(Lexer *lx) {
 static Token read_ident(Lexer *lx) {
     size_t start = lx->pos;
     size_t line = lx->line, col = lx->col;
-    while (lx->pos < lx->len && is_ident(lx->src[lx->pos])) {
-        lx->pos++;
-        lx->col++;
-    }
+    size_t end = start + 1;
+    while (end < lx->len && is_ident(lx->src[end])) ++end;
+    lx->pos = end;
+    lx->col += end - start;
     ForgeStr lex = { (char *)lx->src + start, lx->pos - start };
     TokenKind kind = keyword_kind(lex);
     Token t = make_token(lx, kind, lex);
@@ -368,10 +415,8 @@ Token lexer_peek(Lexer *lx) {
 }
 
 bool lexer_match(Lexer *lx, TokenKind kind) {
-    Token t = lexer_peek(lx);
-    if (t.kind == kind) {
-        lexer_next(lx);
-        return true;
-    }
-    return false;
+    if (lexer_peek_kind(lx) != kind) return false;
+    lx->last = lx->current;
+    lx->has_current = false;
+    return true;
 }

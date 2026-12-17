@@ -7,6 +7,7 @@
 #include "parser.h"
 #include "optimize.h"
 #include "module_loader.h"
+#include "mod_registry.h"
 #include "native_output.h"
 #include "driver.h"
 #include "symbols.h"
@@ -40,11 +41,16 @@ static const char *option_value(int argc, char **argv, int *index) {
     return argv[++*index];
 }
 
+static int usage_error(const char *message) {
+    fprintf(stderr, "forge: fatal: %s\n", message);
+    return 1;
+}
+
 static char *default_output(const char *input) {
     const char *name = forge_output_basename(input);
     size_t len = strlen(name);
     if (len > 3 && strcmp(name + len - 3, ".fg") == 0) len -= 3;
-    if (!len) forge_die("cannot infer output filename; use -o");
+    if (!len) return NULL;
     char *path = malloc(len + 5);
     if (!path) forge_die("out of memory");
     memcpy(path, name, len);
@@ -53,6 +59,13 @@ static char *default_output(const char *input) {
     memcpy(path + len, ".exe", 5);
 #endif
     return path;
+}
+
+static bool needs_module_search(const Program *prog) {
+    if (prog->path_import_count) return true;
+    for (size_t i = 0; i < prog->import_count; i++)
+        if (!forge_import_is_stdlib(prog->imports[i])) return true;
+    return false;
 }
 
 int main(int argc, char **argv) {
@@ -66,14 +79,12 @@ int main(int argc, char **argv) {
     bool check_only = false;
     bool symbols_json = false;
     bool diagnostics_json = false;
-    bool explicit_lib_dir = false;
     const char *input = NULL;
     const char *output = NULL;
     const char *header = NULL;
 
     ForgeDriverConfig cfg;
     forge_driver_config_init(&cfg);
-    forge_driver_detect_paths(&cfg, argv[0]);
 
     const char *includes[256];
     const char *link_libs[32];
@@ -102,12 +113,8 @@ int main(int argc, char **argv) {
             cfg.emit_c_only = true;
         } else if (strcmp(argv[i], "--forge-root") == 0) {
             cfg.forge_root = option_value(argc, argv, &i);
-            cfg.include_dir = NULL;
-            if (!explicit_lib_dir) cfg.lib_dir = NULL;
-            forge_driver_detect_paths(&cfg, argv[0]);
         } else if (strcmp(argv[i], "--lib-dir") == 0) {
             cfg.lib_dir = option_value(argc, argv, &i);
-            explicit_lib_dir = true;
         } else if (strcmp(argv[i], "--cc") == 0) {
             cfg.cc = option_value(argc, argv, &i);
         } else if (strcmp(argv[i], "--check") == 0) {
@@ -120,18 +127,18 @@ int main(int argc, char **argv) {
             cfg.keep_intermediate = true;
         } else if (strcmp(argv[i], "-I") == 0) {
             if (include_count == sizeof(includes) / sizeof(includes[0]))
-                forge_die("too many include directories (maximum 256)");
+                return usage_error("too many include directories (maximum 256)");
             includes[include_count++] = option_value(argc, argv, &i);
         } else if (strcmp(argv[i], "-l") == 0) {
             if (link_lib_count == sizeof(link_libs) / sizeof(link_libs[0]))
-                forge_die("too many link libraries (maximum 32)");
+                return usage_error("too many link libraries (maximum 32)");
             link_libs[link_lib_count++] = option_value(argc, argv, &i);
         } else if (strcmp(argv[i], "-L") == 0) {
             if (lib_dir_count == sizeof(lib_dirs) / sizeof(lib_dirs[0]))
-                forge_die("too many library directories (maximum 32)");
+                return usage_error("too many library directories (maximum 32)");
             lib_dirs[lib_dir_count++] = option_value(argc, argv, &i);
         } else if (argv[i][0] != '-') {
-            if (input) forge_die("multiple input files are not supported");
+            if (input) return usage_error("multiple input files are not supported");
             input = argv[i];
         } else {
             fprintf(stderr, "forge: unknown option '%s'\n", argv[i]);
@@ -163,10 +170,18 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    ForgeDiagnostics diagnostics = {0};
+    forge_set_diagnostics(&diagnostics);
     Lexer lx;
     lexer_init(&lx, src, len);
+    int rc = 1;
+    char *inferred_output = NULL;
     Program prog = parse_program_named(&lx, input);
+    if (diagnostics.count) goto cleanup;
 
+    bool uses_toolchain = !(symbols_json || check_only || cfg.emit_c_only || emit_js);
+    if (uses_toolchain || (!cfg.lib_dir && needs_module_search(&prog)))
+        forge_driver_detect_paths(&cfg, argv[0]);
     ForgeModuleConfig mcfg = {
         .entry_path = input,
         .lib_dir = cfg.lib_dir,
@@ -174,25 +189,29 @@ int main(int argc, char **argv) {
         .include_dir_count = include_count,
     };
     forge_load_modules(&prog, &mcfg);
+    if (diagnostics.count) goto cleanup;
     forge_check_program(&prog);
-    optimize_program(&prog);
-
+    if (diagnostics.count) goto cleanup;
+    forge_set_diagnostics(NULL);
+    rc = 0;
     if (symbols_json) {
         forge_emit_symbols_json(&prog, stdout);
-        program_free(&prog);
-        free(src);
-        return 0;
-    }
-    if (check_only) {
-        program_free(&prog);
-        free(src);
-        return 0;
+        if (fflush(stdout) == EOF || ferror(stdout)) {
+            fprintf(stderr, "forge: failed to write document symbols\n");
+            rc = 1;
+        }
+    } else {
+        optimize_program(&prog);
     }
 
-    int rc = 0;
-    char *inferred_output = NULL;
+    if (symbols_json || check_only) goto cleanup;
+
     if (!output && !lib_mode && !emit_js && !cfg.emit_c_only) {
         inferred_output = default_output(input);
+        if (!inferred_output) {
+            rc = usage_error("cannot infer output filename; use -o");
+            goto cleanup;
+        }
         output = inferred_output;
     }
     if (output && !lib_mode && !emit_js && !cfg.emit_c_only &&
@@ -205,10 +224,15 @@ int main(int argc, char **argv) {
         output = inferred_output;
     }
     if (emit_js && (lib_mode || cfg.emit_c_only || !output || link_lib_count))
-        forge_die("--emit-js requires -o and cannot be combined with native library options");
-    if (lib_mode && !output) forge_die("library mode requires -o");
-    rc = forge_write_outputs(&prog, output, lib_mode ? header : NULL, emit_js, &cfg);
+        rc = usage_error("--emit-js requires -o and cannot be combined with native library options");
+    else if (lib_mode && !output)
+        rc = usage_error("library mode requires -o");
+    else
+        rc = forge_write_outputs(&prog, output, lib_mode ? header : NULL, emit_js, &cfg);
 
+cleanup:
+    if (diagnostics.count) forge_diagnostics_emit(&diagnostics);
+    forge_set_diagnostics(NULL);
     program_free(&prog);
     free(src);
     free(inferred_output);

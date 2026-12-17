@@ -16,6 +16,19 @@ typedef struct SourcePosition { size_t line, character; } SourcePosition;
 
 char *forge_read_source(const char *path, size_t *length);
 bool forge_same_file(const char *input, const char *output);
+enum { FORGE_MAX_DIAGNOSTICS = 100 };
+typedef struct ForgeDiagnostics {
+    size_t count, reports;
+    struct ForgeDiagnostic {
+        SourceSpan span;
+        char *phase, *message, *legacy;
+    } entries[FORGE_MAX_DIAGNOSTICS];
+} ForgeDiagnostics;
+/* Emit before releasing the program's borrowed source buffers. */
+void forge_diagnostics_emit(ForgeDiagnostics *collector);
+void forge_set_diagnostics(ForgeDiagnostics *collector);
+size_t forge_diagnostic_count(void);
+size_t forge_diagnostic_reports(void); /* Includes suppressed repeats. */
 void forge_set_diagnostics_json(bool enabled);
 /* Width of the first UTF-8 scalar, or one byte for malformed input. */
 size_t forge_utf8_width(const char *text, size_t available);
