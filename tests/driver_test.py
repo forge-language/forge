@@ -210,7 +210,8 @@ class DriverTest(unittest.TestCase):
             self.source.write_text(f'library example {{ export fn {function}(): int {{ return 1; }} }}')
             built = self.compile(*args)
             self.assertEqual(built.returncode, 0, built.stderr)
-            members = subprocess.check_output(['ar', 't', str(archive)], text=True).splitlines()
+            members = [m for m in subprocess.check_output(['ar', 't', str(archive)], text=True).splitlines()
+                       if not m.startswith('__.SYMDEF')]  # BSD ar lists its symbol table as a member
             self.assertEqual(len(members), 1, members)
             self.assertIn(function, header.read_text())
 
