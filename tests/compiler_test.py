@@ -90,6 +90,58 @@ class CompilerRegressionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return binary
 
+    def test_match_return_arms_evaluate_once_and_keep_first_duplicate(self):
+        self.run_program('''fn observe(n:int):int { println(n); return n; }
+            fn ordered(n:int):int {
+                match observe(n) { 0001 => { return 7; } 9223372036854775807 => return 8; }
+                return 11;
+            }
+            fn duplicate(n:int):int { match n { 02 => return 4; 2 => return 5; _ => return 6; } }
+            native main {
+                println(ordered(9223372036854775807));
+                println(ordered(-1));
+                println(duplicate(2));
+            }''', '9223372036854775807\n8\n-1\n11\n4\n')
+
+    def test_pipe_chains_bare_and_parenthesized_calls(self):
+        self.run_program(
+            'fn twice(n: int): int { return n * 2; }\n'
+            'fn add(a: int, b: int): int { return a + b; }\n'
+            'native main { println(3 |> twice |> add(4) |> twice); }',
+            '20\n')
+
+    def test_string_reads_observe_native_mutation_and_header_overrides(self):
+        source = '''import strings;
+            extern fn text():string; extern fn shorten():int;
+            native main {
+                let s:string=text();let i:int=0;let sum:int=0;
+                println(s[3]);println(str_char_at(s,7));println(s[8]);
+                while(i<str_len(s)){sum=sum+s[i];if(i==0){shorten();}i=i+1;}
+                println(sum);println(str_char_at(s,1));println(s[-1]);println(s[7]);
+            }'''
+        bridge = Path(self.temp.name) / 'read_bridge.h'
+        wrapper = Path(self.temp.name) / 'cc-read-bridge'
+        wrapper.write_text('#!/usr/bin/env python3\nimport os,sys\n'
+                           f'cc={config.cc!r}\n'
+                           f'os.execv(cc,[cc,"-include",{str(bridge)!r},*sys.argv[1:]])\n')
+        wrapper.chmod(0o755)
+        declarations = '''#include "forge/string.h"
+            static char buffer[]="abcdefg\\377";
+            const char *text(void){return buffer;}
+            int64_t shorten(void){buffer[1]=0;return 0;}
+        '''
+        for overrides, expected in [
+            ('', '100\n255\n-1\n97\n-1\n-1\n-1\n'),
+            ('#define fr_str_len(s) 1\n#define fr_str_char_at(s,i) (10+(i))\n',
+             '13\n17\n18\n10\n11\n9\n17\n'),
+        ]:
+            with self.subTest(overrides=bool(overrides)):
+                bridge.write_text(declarations + overrides)
+                binary = self.compile_program(source, str(wrapper))
+                result = subprocess.run([binary], text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
     def test_append_loop_lowering_builds_with_abi_only_string_header(self):
         wrapper = Path(self.temp.name) / 'cc-no-inline'
         wrapper.write_text(
@@ -122,7 +174,15 @@ native main {let view:int=str_view("ABC");println(weighted(view));return 0;}'''
         result = self.invoke(self.source, '--emit-c', '-o', generated_c)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('fr_detail_str_view_at_unchecked(view,i)', generated_c.read_text())
+        self.assertIn('fr_handle_pin(view, FR_HANDLE_VIEW)', generated_c.read_text())
+        self.assertIn('fr_handle_unpin(view)', generated_c.read_text())
         self.run_program(optimized, '198\n')
+        unknown = optimized.replace('fn weighted', 'fn effect():int{str_reset_arena();return 0;} fn weighted').replace(
+            'sum=sum+str_view_at', 'effect();sum=sum+str_view_at')
+        self.source.write_text(unknown)
+        result = self.invoke(self.source, '--emit-c', '-o', generated_c)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('fr_detail_str_view_at_unchecked(view,i)', generated_c.read_text())
 
         non_tail_increment = optimized.replace(
             'while(i<n){sum=sum+str_view_at(view,i);i=i+1;}',
@@ -573,6 +633,21 @@ native main {let view:int=str_view("ABC");println(weighted(view));return 0;}'''
             println(y);
             return 0;
         }''', 'inner\n7\n3\n')
+
+    def test_shadow_initializers_see_outer_bindings(self):
+        self.run_program('''const LIMIT=40;
+            fn next(n:int):int { println(n); return n+1; }
+            fn answer():int { return 42; }
+            fn work(x:int):int {
+                { let x:int=next(x); println(x); }
+                { let x:bool=(x==0) && (next(x)==0); println(x); }
+                for(let x:int=x+1; x<43; x=x+1) { println(x); }
+                return x;
+            }
+            native main {
+                let LIMIT:int=LIMIT+1; println(work(LIMIT));
+                let answer:int=answer(); println(answer);
+            }''', '41\n42\n0\n42\n41\n42\n')
 
     def test_promoted_local_index_shadow_types_and_for_scope(self):
         padding = ''.join(f'let p{i}:int=seed+{i};' for i in range(80))
@@ -1173,6 +1248,29 @@ second");
             return 0;
         }''', '{"status":"ok"}\na\nb\tc\\d\nfirst\nsecond\n')
 
+    def test_library_literal_bytes_across_output_chunks(self):
+        work = self.source.parent
+        prefix = 'x' * 250
+        self.source.write_text('library data {export fn value():string{return "' +
+                               prefix + r'??=\0' + '7é' + r'\"\\\n' + '";}}')
+        archive, header = work / 'libdata.a', work / 'data.h'
+        result = self.invoke('--lib', self.source, '-o', archive, '--header', header,
+                             '--forge-root', config.root, '--cc', config.cc)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        client = work / 'client.c'
+        client.write_text('''#include "data.h"
+#include <string.h>
+int main(void) {
+    const unsigned char suffix[] = {63, 63, 61, 0, 55, 195, 169, 34, 92, 10, 0};
+    const char *value = frlib_data_value();
+    for (int i = 0; i < 250; i++) if (value[i] != 'x') return 1;
+    return memcmp(value + 250, suffix, sizeof(suffix)) != 0;
+}
+''')
+        binary = work / 'client'
+        subprocess.run([config.cc, client, archive, '-o', binary], check=True, timeout=20)
+        subprocess.run([binary], check=True, timeout=10)
+
     def test_multiply_zero_preserves_value_and_side_effects(self):
         self.run_program('''
 fn zero(x: int): int { return x * 0; }
@@ -1225,6 +1323,49 @@ process main {
         self.assertIn('return FR_CORO_WAITING_RECV;', generated)
         self.run_program(source, '42\ndone\n')
 
+    def test_implicit_io_prints_in_a_receiving_coroutine(self):
+        source = """process main {
+            coroutine read() {
+                print("value"); print_str("="); print_int(recv()+1); println();
+                eprint("done"); eprintln("!");
+            }
+            spawn read(); send process_self(), Number, 41;
+        }"""
+        binary = self.compile_program(source)
+        result = subprocess.run([binary], text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "value=42\n")
+        self.assertEqual(result.stderr, "done!\n")
+
+    def test_declared_println_receives_arguments_before_call(self):
+        self.run_program("""import io;
+            fn tick(n:int):int { print("t"); print_int(n); print(";"); return n; }
+            fn println(a:int,b:int):int {
+                print("r"); print_int(a); print(","); print_int(b); print(";");
+                return a+b;
+            }
+            process main {
+                coroutine read() {
+                    println(tick(10)+recv(),tick(20)+recv());
+                    let n:int=println(tick(30)+recv(),tick(40)+recv()); print_int(n);
+                }
+                spawn read();
+                send process_self(), Number, 1; send process_self(), Number, 2;
+                send process_self(), Number, 3; send process_self(), Number, 4;
+            }""", "t10;t20;r11,22;t30;t40;r33,44;77")
+
+    def test_nested_receives_across_coroutine_group_boundary(self):
+        padding = ''.join(f'coroutine empty{i}() {{}}\n' for i in range(31))
+        self.run_program('fn report(value:int):void { if(value==42){println();} }\n'
+                         'process main {' + padding + """
+            coroutine before() { report(recv() + 1); }
+            coroutine after() { report(recv() + 1); }
+            spawn before();
+            spawn after();
+            send process_self(), Number, 41;
+            send process_self(), Number, 41;
+        }""", '\n\n')
+
     def test_nested_receives_preserve_effects_and_resume_control_flow(self):
         # Force scheduler turns between messages, including after loop continue.
         values = [3, 7, 1, 8, 0, 1, 4, 1, 7, 0, 10, 13]
@@ -1256,6 +1397,21 @@ process main {
         result = subprocess.run([str(binary)], text=True, capture_output=True, timeout=10, **options)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, 'p2\n57\ns\n8\n0\n5\n11\n9\n23\n')
+
+    def test_process_lookup_preserves_first_duplicate_and_skips_missing_children(self):
+        declarations = ''.join(f'process P{i} {{}}\n' for i in range(48))
+        self.source.write_text(declarations + 'process repeat {} process repeat {}\n'
+                               + 'process main {' + 'process_id(P47);' * 8
+                               + 'process_id(repeat);}\n'
+                               + 'supervisor team { repeat; absent; P47; }')
+        output = self.source.with_suffix('.c')
+        result = self.invoke('--emit-c', '-o', output, self.source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = output.read_text()
+        self.assertRegex(generated, r'\(\(int64_t\)\(intptr_t\)\w+p48\);')
+        links = [line.strip() for line in generated.splitlines() if 'fr_supervisor_add_child(' in line]
+        self.assertEqual(links, ['fr_supervisor_add_child(sup_team, proc_repeat);',
+                                 'fr_supervisor_add_child(sup_team, proc_P47);'])
 
     def test_receive_owned_string_between_processes(self):
         self.run_program('''import strings;

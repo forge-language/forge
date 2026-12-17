@@ -1440,10 +1440,8 @@ static bool cg_view_loop_body_safe(Codegen *cg, Stmt *s, Stmt *increment,
                     view, index, bound, depth + 1, false, expression_allows_at)) return false;
             break;
         case STMT_RETURN:
-            if (s->as.ret && !cg_view_pure_expr(cg, s->as.ret, view, index,
-                    expression_allows_at, depth + 1))
-                return false;
-            break;
+            /* An early return would bypass the loop's unpin. */
+            return false;
         case STMT_BREAK: case STMT_CONTINUE:
             break;
         default:
@@ -2076,7 +2074,7 @@ static void emit_reserved_builder_loop(Codegen *cg, CgReservedBuilderLoop plan,
     cg->safe_increment = step;
     cg_line(cg, "{");
     cg->indent++;
-    cg_line(cg, "fr_detail_str_builder *%s = (fr_detail_str_builder *)(intptr_t)%.*s;",
+    cg_line(cg, "fr_detail_str_builder *%s = fr_handle_pin(%.*s, FR_HANDLE_BUILDER);",
             descriptor, (int)builder.len, builder.data);
     cg_line(cg, "if (%s && %.*s > 0 && %s->data && %s->len == 0 && %s->cap > (uint64_t)%.*s) {",
             descriptor, (int)bound.len, bound.data, descriptor, descriptor, descriptor,
@@ -2093,8 +2091,10 @@ static void emit_reserved_builder_loop(Codegen *cg, CgReservedBuilderLoop plan,
     cg->indent--;
     cg_line(cg, "}");
     cg_line(cg, "%s->len = (size_t)%.*s;", descriptor, (int)bound.len, bound.data);
+    cg_line(cg, "fr_handle_unpin(%.*s);", (int)builder.len, builder.data);
     cg->indent--;
     cg_line(cg, "} else {");
+    cg_line(cg, "if (%s) fr_handle_unpin(%.*s);", descriptor, (int)builder.len, builder.data);
     cg->indent++;
     cg_line(cg, "while (%.*s < %.*s) {", (int)index.len, index.data, (int)bound.len, bound.data);
     cg->indent++;
@@ -2426,7 +2426,7 @@ static bool emit_periodic_view_sum(Codegen *cg, FnDecl *fn) {
         id++;
     } while (collision);
     cg_line(cg, "{"); cg->indent++;
-    cg_line(cg, "const fr_detail_str_view *%s = (const fr_detail_str_view *)(intptr_t)%.*s;",
+    cg_line(cg, "const fr_detail_str_view *%s = fr_handle_pin(%.*s, FR_HANDLE_VIEW);",
             names[0], (int)view.len, view.data);
     cg_line(cg, "int64_t %s = %.*s %% INT64_C(%lld) + INT64_C(1);",
             names[1], (int)offset.len, offset.data, (long long)period);
@@ -2449,8 +2449,11 @@ static bool emit_periodic_view_sum(Codegen *cg, FnDecl *fn) {
     cg_line(cg, "while (%s < %s) {", names[4], names[3]); cg->indent++;
     cg_line(cg, "%s += (uint64_t)(%s[%s] * %s[%s]);", names[5], names[2], names[4], names[6], names[7]);
     cg_line(cg, "%s++; %s++;", names[4], names[7]); cg->indent--; cg_line(cg, "}");
+    cg_line(cg, "fr_handle_unpin(%.*s);", (int)view.len, view.data);
     cg_line(cg, "return __forge_i64_bits(%s);", names[5]);
-    cg->indent--; cg_line(cg, "}"); cg->indent--; cg_line(cg, "}");
+    cg->indent--; cg_line(cg, "}");
+    cg_line(cg, "if (%s) fr_handle_unpin(%.*s);", names[0], (int)view.len, view.data);
+    cg->indent--; cg_line(cg, "}");
     return true;
 }
 
@@ -2565,12 +2568,21 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
                 s->as.while_stmt.body, s->as.while_stmt.body->last);
             cg->safe_view_at_view = (ForgeStr){0};
             cg->safe_view_at_index = (ForgeStr){0};
-            prove_view_at_loop(cg, block_first, s, cg->safe_increment);
+            if (!in_coro) prove_view_at_loop(cg, block_first, s, cg->safe_increment);
             if (!in_coro && emit_mersenne_loop_version(cg, s, proc_var)) {
                 cg->safe_increment = saved_increment;
                 cg->safe_view_at_view = saved_view_at_view;
                 cg->safe_view_at_index = saved_view_at_index;
                 break;
+            }
+            ForgeStr pinned = cg->safe_view_at_view;
+            if (pinned.len) {
+                cg_line(cg, "{");
+                cg->indent++;
+                cg_line(cg, "void *%sview_pin = fr_handle_pin(%.*s, FR_HANDLE_VIEW);",
+                        private_prefix(cg), (int)pinned.len, pinned.data);
+                cg_line(cg, "if (%sview_pin) {", private_prefix(cg));
+                cg->indent++;
             }
             cg_line(cg, "while (");
             emit_expr(cg, s->as.while_stmt.cond);
@@ -2587,6 +2599,25 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
             cg->indent--;
             cg_indent(cg);
             fputs("}\n", cg->out);
+            if (pinned.len) {
+                cg_line(cg, "fr_handle_unpin(%.*s);", (int)pinned.len, pinned.data);
+                cg->indent--;
+                cg_line(cg, "} else {");
+                cg->indent++;
+                cg_line(cg, "while (");
+                emit_expr(cg, s->as.while_stmt.cond);
+                fputs(") {\n", cg->out);
+                cg->indent++;
+                cg->continue_label = 0;
+                emit_block_stmts(cg, s->as.while_stmt.body->first, proc_var, false);
+                cg->continue_label = saved_cont;
+                cg->indent--;
+                cg_line(cg, "}");
+                cg->indent--;
+                cg_line(cg, "}");
+                cg->indent--;
+                cg_line(cg, "}");
+            }
             break;
         }
         case STMT_FOR: {
