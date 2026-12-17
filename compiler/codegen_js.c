@@ -204,7 +204,9 @@ static void expression(JS *g, Expr *e) {
     ForgeStr fn = e->as.call.name;
     const char *standard = e->as.call.implicit_io_target;
     if (!standard) standard = forge_std_lookup_c_name(&g->std, fn);
-    if (expr_is_builtin_println(e))
+    if (forge_str_eq(fn, forge_str("int"))) fputs("BigInt", g->out);
+    else if (forge_str_eq(fn, forge_str("bool"))) fputs("Boolean", g->out);
+    else if (expr_is_builtin_println(e))
       fputs("__forge.println", g->out);
     else if (standard) {
       if (!supported_standard(standard)) {

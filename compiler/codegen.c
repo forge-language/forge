@@ -682,6 +682,12 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
     }
     case EXPR_CALL: {
         ForgeStr name = e->as.call.name;
+        if (forge_str_eq(name, forge_str("int")) || forge_str_eq(name, forge_str("bool"))) {
+            fputs(forge_str_eq(name, forge_str("bool")) ? "((int64_t)!!(" : "((int64_t)(", cg->out);
+            emit_expr(cg, e->as.call.args[0]);
+            fputs("))", cg->out);
+            break;
+        }
         if (forge_str_eq(name, forge_str("!print_arg"))) {
             fputs("FORGE_PRINT_AUTO(", cg->out);
             emit_expr(cg, e->as.call.args[0]);

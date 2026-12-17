@@ -1,0 +1,4 @@
+native main {
+    let x: int = true;
+    return 0;
+}

@@ -81,6 +81,18 @@ class ArithmeticTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout, expected)
 
+    def test_arithmetic_with_native_string_index_override(self):
+        source = '''native main {
+            let s:string="AB";
+            println(s[0]+1==1.75);
+            println((s[1]+1)*2==5.5);
+        }'''
+        with tempfile.TemporaryDirectory() as directory:
+            header = Path(directory) / 'string_override.h'
+            header.write_text('#include "forge/string.h"\n'
+                              '#define fr_str_char_at(s,i) (0.75 + (i))\n')
+            self.execute(source, '1\n1\n', js=False, extra_c_flags=('-include', str(header)))
+
     def test_reserved_builder_signed_byte_and_index_oracle(self):
         source = '''import strings;
 fn make(n:int,seed:int):string {
@@ -715,7 +727,7 @@ spawn work(1);}'''
         self.execute(source, '2\n1\n', js=False)
 
     def test_bool_promotion_and_short_circuit(self):
-        self.execute('fn invalid():int{return 1/0;} native main {let yes:bool=true;let no:bool=false;println(yes+yes);println(5-no);println(yes*7);if(no && invalid()){return 1;}if(yes || invalid()){println(1);}return 0;}', '2\n5\n7\n1\n')
+        self.execute('fn invalid():int{return 1/0;} native main {let yes:bool=true;let no:bool=false;println(int(yes)+int(yes));println(5-int(no));println(int(yes)*7);if(no && invalid()){return 1;}if(yes || invalid()){println(1);}return 0;}', '2\n5\n7\n1\n')
 
     def test_folded_negative_zero_in_native_constant(self):
         self.execute('''extern fn negative_zero(x:float):int;
@@ -735,7 +747,7 @@ _Static_assert(Boundary_Next == INT64_MIN + 1, "enum next");''')
     def test_math_integer_arguments(self):
         self.execute('''import math; import strings;
 native main {
- println(pow_i(true,3)); println(pow_i(2,false)); println(str_from_int(abs_i(true)));
+ println(pow_i(int(true),3)); println(pow_i(2,int(false))); println(str_from_int(abs_i(int(true))));
  println(pow_i(-3,3)); println(abs_i(-17)); return 0;
 }''', '1\n1\n1\n-27\n17\n')
 

@@ -1,0 +1,4 @@
+native main {
+    if (bool(42) && 1) { println(int(true)); }
+    return int(bool(0));
+}

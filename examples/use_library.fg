@@ -5,10 +5,13 @@ import mathutil;
 process main {
     let msg: string = greeting.hello("Forge");
     println(msg);
-    println(greeting.shout("library"));
+    let shout: string = greeting.shout("library");
+    println(shout);
 
     let a: int = mathutil.add(10, 32);
     println("add:", a);
-    println("twice:", mathutil.twice(21));
-    println("square:", mathutil.square(8));
+    let twice: int = mathutil.twice(21);
+    let square: int = mathutil.square(8);
+    println("twice:", twice);
+    println("square:", square);
 }

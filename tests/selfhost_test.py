@@ -381,6 +381,39 @@ native main {
                 self.assertIn('forge-fg: semantic:', result.stderr)
                 self.assertFalse(output.exists())
 
+    def test_constant_shadow_checks_use_whole_declared_names(self):
+        self.compare_native_compilers('''// const value = 9;
+fn pick(value: int): int {
+    let flag: int = value;
+    return flag;
+}
+const values = 1;
+const xflag = 2;
+native main { println(pick(3)); }
+''', '3\n')
+        self.source.write_text('const SAME = unknown;\nconst SAME = 2;\nnative main {}\n')
+        result = self.invoke(self.source, '--emit-c', '-o', 'rejected.c')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('unknown value: unknown', result.stderr)
+
+    def test_function_emission_preserves_forward_calls_and_body_boundaries(self):
+        self.compare_native_compilers('''fn first(n: int): int {
+    if (n == 0) { return last(); } else { return n; }
+}
+// fn fake(): int { return 99; }
+fn empty(): void {}
+fn last(): int { empty(); return 2; }
+native main { println("fn fake() {}", first(0), first(3)); }
+''', 'fn fake() {}23\n')
+
+    def test_main_discovery_before_and_after_functions(self):
+        function = 'fn text(): string { return "native main {}"; }\n'
+        for main in ['native main', 'process main']:
+            block = main + ' { println(text()); }\n'
+            for source in [function + block, block + function]:
+                with self.subTest(source=source):
+                    self.compare_native_compilers(source, 'native main {}\n')
+
     def test_return_paths_forward_constants_and_nested_loop_exits(self):
         self.compare_native_compilers('''const VALUE = 3;
 fn choose(flag: bool): string {
@@ -395,13 +428,13 @@ fn endless(): int { while (true) { while (true) { break; } continue; } }
 fn loop_return(): int { while (1) { return 8; } }
 fn for_return(): int { for (let i: int = 0; true; i = i + 1) { return 10; } }
 fn for_endless(): int { for (let i: int = 0; true; i = i + 1) { continue; } }
-fn block(): bool { { return 9; } }
+fn block(): int { { return 9; } }
 fn finish(): void { return; }
 native main {
     let local: string = "local";
-    let x: int = true;
-    let y: bool = 2;
-    x += y; x *= 2;
+    let x: int = int(true);
+    let y: bool = bool(2);
+    x += int(y) + 1; x *= 2;
     println(VALUE, local, choose(y), select(0), select(2), literal(), loop_return(), block(), x);
     println(for_return());
     finish();
@@ -434,7 +467,8 @@ native main {
                 self.assertFalse(output.exists())
 
     def test_expression_comments_preserve_native_semantics(self):
-        self.compare_native_compilers('''fn sum(n: int): int {
+        self.compare_native_compilers('''import strings;
+fn sum(n: int): int {
     return n // ignored: } ) ; unsupported bool
         + 2;
 }
@@ -451,10 +485,12 @@ native main {
         ; i < 2 // ; ) }
         ; i = i + 1 // ; ) }
         ) { println(i); }
+    println(str_len("true //") + int(true // false stays in the comment
+        && !false));
     return 0 // ; }
         ;
 }
-''', '3\nstring\nliteral // ; ) } "quote"\n0\n1\n')
+''', '3\nstring\nliteral // ; ) } "quote"\n0\n1\n8\n')
 
     def test_println_uses_expression_types_and_preserves_argument_order(self):
         self.compare_native_compilers('''import strings;
@@ -595,6 +631,37 @@ process main {
         self.assertEqual(native.returncode, 7)
         self.assertEqual(native.stdout, '1\n2\n')
 
+    def test_shadow_initializer_uses_the_outer_binding_once(self):
+        self.compare_native_compilers('''fn observe(n:int):int { println(n); return n+1; }
+fn adjust(x:int, y:int):int {
+    if (x > 0) {
+        let x:int=observe(x);
+        let y:int=y+2;
+        let __forge_init_x:int=4;
+        let __forge_init_0x:int=5;
+        let __forge_init_1x:int=6;
+        println(x); println(y); println(__forge_init_x+__forge_init_0x+__forge_init_1x);
+    }
+    for(let x:int=x+1; x<43; x=x+1) { println(x); }
+    return x;
+}
+native main { println(adjust(41, 8)); let observe:int=observe(6); println(observe); }
+''', '41\n42\n10\n15\n42\n41\n6\n7\n')
+
+    def test_initializer_only_counts_complete_identifiers_outside_strings_and_comments(self):
+        self.source.write_text('''native main {
+    let suffix:int=8;
+    let fix:int=suffix;
+    let s:string="text \\"s\\"";
+    let value:int=fix // value
+      + 1;
+    println(s); println(value);
+}''')
+        output = self.directory / 'ordinary.c'
+        result = self.invoke(self.source, '--emit-c', '-o', output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('__forge_init_', output.read_text())
+
     def test_match_arm_keeps_statements_after_println(self):
         self.source.write_text('native main {\n match 1 {\n 1 => { println(1); return 7; }\n _ => { return 2; }\n }\n return 0;\n}\n')
         result = self.invoke(self.source, '-o', 'match-arm', *self.native_flags())
@@ -632,6 +699,28 @@ native main {
     return 0;
 }
 ''', 'select\nfirst; => }\nsecond\nnested\nbranch\ndecimal\nmaximum\nafter\n')
+
+    def test_match_return_dispatch_preserves_value_and_first_arm(self):
+        self.source.write_text('''fn observe(n: int): int { println(n); return n; }
+fn ordered(n: int): int {
+    match observe(n) {
+        0001 => return 7;
+        9223372036854775807 => return 8;
+    }
+    return 11;
+}
+fn duplicate(n: int): int {
+    match n { 02 => return 4; 2 => return 5; _ => return 6; }
+}
+native main {
+    println(ordered(9223372036854775807));
+    println(ordered(-1));
+    println(duplicate(2));
+}
+''')
+        result = self.invoke(self.source, '-o', 'dispatch', *self.native_flags())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.run_binary(self.directory / 'dispatch', '9223372036854775807\n8\n-1\n11\n4\n')
 
     def test_match_rejects_malformed_patterns_and_unreachable_arms(self):
         for arms in ['_ => {} 1 => {}', '_ => {} _ => {}', 'name => {}',
@@ -694,6 +783,23 @@ native main {
         result = self.invoke(self.source, '-o', 'identifiers', *self.native_flags())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.run_binary(self.directory / 'identifiers', '7\n8\n9\n')
+
+    def test_validation_matches_complete_identifiers(self):
+        reserved = ("coroutine", "spawn", "yield", "await", "extern", "struct", "enum", "float")
+        output = self.directory / "keywords.c"
+        for word in reserved:
+            with self.subTest(word=word):
+                self.source.write_text(f"native main {{ {word}; }}")
+                result = self.invoke(self.source, "-o", output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.strip(), f"forge-fg: unsupported self-hosted token: {word}")
+                self.assertFalse(output.exists())
+
+        words = (*reserved, "let", "println", "match")
+        bindings = [f"let {word}_value: int = 1;" for word in words]
+        self.source.write_text("native main { " + " ".join(bindings) + " }")
+        result = self.invoke(self.source, "-o", output)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_builtin_prefixes_preserve_user_functions_and_short_names(self):
         names = ['os_total', 'str_total', 'fs_total', 'print_total',

@@ -1,0 +1,5 @@
+import greeting;
+native main {
+    let x = greeting.hello("Forge");
+    return 0;
+}

@@ -140,6 +140,7 @@ struct Stmt {
         bool mutable_;
         bool owned_;
         bool borrowed_;
+        bool annotated;
     } let_flags;
     union {
         struct {
@@ -321,6 +322,7 @@ typedef struct {
 } FileModule;
 
 typedef struct {
+    const char *binary_lib_dir;
     ConstExpansion *expansions;
     size_t expansion_count, expansion_capacity;
     SourceFile **source_files;

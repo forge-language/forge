@@ -36,33 +36,35 @@ fn skip_ws(src_view: int, i: int): int {
 }
 
 fn starts_at(src_view: int, i: int, kw: string): bool {
-    return str_view_matches(src_view, i, kw);
+    return bool(str_view_matches(src_view, i, kw));
 }
 
 fn keyword_at(src_view: int, i: int, kw: string): bool {
-    if (starts_at(src_view, i, kw) == 0) { return false; }
-    return is_ident(str_view_at(src_view, i + str_len(kw))) == 0;
+    if (!starts_at(src_view, i, kw)) { return false; }
+    return !is_ident(str_view_at(src_view, i + str_len(kw)));
 }
 
 // Scan either paired delimiter with the same string/comment rules.
 fn matching_delimiter(src_view: int, open: int, opening: int, closing: int): int {
     let depth: int = 0;
     let i: int = open;
-    let in_str: bool = false;
     let end: int = str_view_len(src_view);
     while (i < end) {
         let ch: int = str_view_at(src_view, i);
-        if (in_str == true) {
-            if (ch == 92) { i = i + 2; continue; }
-            if (ch == 34) { in_str = false; }
+        if (ch == 34) {
             i = i + 1;
+            while (i < end) {
+                ch = str_view_at(src_view, i);
+                if (ch == 92) { i = i + 2; continue; }
+                i = i + 1;
+                if (ch == 34) { break; }
+            }
             continue;
         }
         if (ch == 47 && str_view_at(src_view, i + 1) == 47) {
             while (i < end && str_view_at(src_view, i) != 10) { i = i + 1; }
             continue;
         }
-        if (ch == 34) { in_str = true; i = i + 1; continue; }
         if (ch == opening) { depth = depth + 1; }
         if (ch == closing) {
             depth = depth - 1;
@@ -193,57 +195,56 @@ fn builtin_prefix_at(view: int, start: int): bool {
     return false;
 }
 
+fn quoted_end(view: int, start: int, end: int): int {
+    let i: int = start + 1;
+    while (i < end) {
+        let ch: int = str_view_at(view, i);
+        if (ch == 92) { i = i + 2; continue; }
+        i = i + 1;
+        if (ch == 34) { break; }
+    }
+    return i;
+}
+
 fn compile_expr(expr: string): string {
     let expr_view: int = str_view(expr);
-    let out: int = str_builder();
-    out = str_builder_append(out, "");
-    let i: int = 0;
     let n: int = str_view_len(expr_view);
+    let out: int = 0;
+    let copied: int = 0;
+    let i: int = 0;
     while (i < n) {
+        let start: int = i;
         let ch: int = str_view_at(expr_view, i);
-        // A copied line comment could swallow generated C punctuation.
+        let replacement: string = "";
         if (ch == 47 && str_view_at(expr_view, i + 1) == 47) {
+            // A copied line comment could swallow generated C punctuation.
             while (i < n && str_view_at(expr_view, i) != 10) { i = i + 1; }
-            out = str_builder_char(out, 32);
+            replacement = " ";
+        } else if (ch == 34) {
+            i = quoted_end(expr_view, i, n);
             continue;
-        }
-        if (ch == 34) {
-            let j: int = i + 1;
-            while (j < n) {
-                if (str_view_at(expr_view, j) == 92) { j = j + 2; continue; }
-                if (str_view_at(expr_view, j) == 34) { break; }
-                j = j + 1;
-            }
-            out = str_builder_append_view(out, expr_view, i, j - i + 1);
-            i = j + 1;
-            continue;
-        }
-        if (is_ident(ch) == 1) {
-            let j: int = i;
-            while (j < n && is_ident(str_view_at(expr_view, j)) == 1) { j = j + 1; }
-            if (j - i == 4 && starts_at(expr_view, i, "true") == 1) {
-                out = str_builder_char(out, 49);
-                i = j;
-                continue;
-            }
-            if (j - i == 5 && starts_at(expr_view, i, "false") == 1) {
-                out = str_builder_char(out, 48);
-                i = j;
-                continue;
-            }
-            // Copy ordinary tokens directly without an arena substring.
-            if (j - i < 5 || builtin_prefix_at(expr_view, i) == 0) {
-                out = str_builder_append_view(out, expr_view, i, j - i);
-            } else {
-                let id: string = str_view_sub(expr_view, i, j - i);
-                out = str_builder_append(out, map_ident(id));
-            }
-            i = j;
-            continue;
-        }
-        out = str_builder_char(out, ch);
-        i = i + 1;
+        } else if (is_ident(ch)) {
+            i = i + 1;
+            while (i < n && is_ident(str_view_at(expr_view, i))) { i = i + 1; }
+            let width: int = i - start;
+            if (width == 4 && starts_at(expr_view, start, "true")) { replacement = "1"; }
+            else if (width == 5 && starts_at(expr_view, start, "false")) { replacement = "0"; }
+            else if (width == 3 && starts_at(expr_view, start, "int")) { replacement = "(int64_t)"; }
+            else if (width == 4 && starts_at(expr_view, start, "bool")) { replacement = "(int64_t)!!"; }
+            else if (width >= 5 && builtin_prefix_at(expr_view, start)) {
+                let id: string = str_view_sub(expr_view, start, width);
+                replacement = map_ident(id);
+                if (str_eq(replacement, id)) { continue; }
+            } else { continue; }
+        } else { i = i + 1; continue; }
+
+        if (copied == 0) { out = str_builder(); }
+        out = str_builder_append_view(out, expr_view, copied, start - copied);
+        out = str_builder_append(out, replacement);
+        copied = i;
     }
+    if (copied == 0) { return expr; }
+    out = str_builder_append_view(out, expr_view, copied, n - copied);
     return str_builder_finish(out);
 }
 
@@ -384,8 +385,38 @@ fn match_pattern_end(view: int, start: int, end: int): int {
     return i;
 }
 
-fn append_match_arms(out: int, src: string, start: int, end: int): int {
-    let view: int = str_view(src);
+// Increasing values are distinct, and a direct return cannot fall through or capture a loop break.
+fn ordered_return_arms(view: int, start: int, end: int): bool {
+    let i: int = skip_ws(view, start);
+    let previous: int = -1;
+    while (i < end) {
+        let ch: int = str_view_at(view, i);
+        if (ch == 95) { i = i + 1; } else {
+            let value: int = 0;
+            // validate_match already checked that this decimal fits in int64_t.
+            while (ch >= 48 && ch <= 57) {
+                value = value * 10 + (ch - 48);
+                i = i + 1;
+                ch = str_view_at(view, i);
+            }
+            if (value <= previous) { return false; }
+            previous = value;
+        }
+        let body: int = skip_ws(view, skip_ws(view, i) + 2);
+        if (keyword_at(view, body, "return") == false) { return false; }
+        i = skip_ws(view, find_stmt_end(view, body, end) + 1);
+    }
+    return previous >= 0;
+}
+
+fn append_match_arms(out: int, view: int, start: int, end: int, prefix: string): int {
+    let numeric: string = "    } else if (__match_val == ";
+    let suffix: string = ") {";
+    let wildcard: string = "    } else {";
+    if (ordered_return_arms(view, start, end)) {
+        out = str_builder_append(out, "    switch (__match_val) {\n");
+        numeric = "    case "; suffix = ":"; wildcard = "    default:";
+    } else { out = str_builder_append(out, "    if (0) {\n"); }
     let i: int = skip_ws(view, start);
     while (i < end) {
         let pattern_end: int = match_pattern_end(view, i, end);
@@ -393,19 +424,19 @@ fn append_match_arms(out: int, src: string, start: int, end: int): int {
         let body: int = skip_ws(view, arrow + 2);
         let next: int = statement_end(view, body, end, 0);
         if (str_view_at(view, i) == 95) {
-            out = str_builder_append(out, "    } else {");
+            out = str_builder_append(out, wildcard);
         } else {
             // C treats leading zeros as octal; Forge patterns are decimal.
             while (i + 1 < pattern_end && str_view_at(view, i) == 48) { i = i + 1; }
-            out = str_builder_append(out, "    } else if (__match_val == ");
+            out = str_builder_append(out, numeric);
             out = str_builder_append_view(out, view, i, pattern_end - i);
-            out = str_builder_append(out, ") {");
+            out = str_builder_append(out, suffix);
         }
         out = str_builder_append(out, nl());
         if (str_view_at(view, body) == 123) {
-            out = str_builder_append(out, compile_block(src, body + 1, next - 1));
+            out = append_block(out, view, body + 1, next - 1, prefix);
         } else {
-            out = str_builder_append(out, compile_block(src, body, next));
+            out = append_block(out, view, body, next, prefix);
         }
         i = skip_ws(view, next);
     }
@@ -415,20 +446,22 @@ fn append_match_arms(out: int, src: string, start: int, end: int): int {
 fn find_separator_at(src_view: int, start: int, end: int, separator: int): int {
     let semi: int = start;
     let depth: int = 0;
-    let in_str: bool = false;
     while (semi < end) {
         let ch: int = str_view_at(src_view, semi);
-        if (in_str == true) {
-            if (ch == 92) { semi = semi + 2; continue; }
-            if (ch == 34) { in_str = false; }
+        if (ch == 34) {
             semi = semi + 1;
+            while (semi < end) {
+                ch = str_view_at(src_view, semi);
+                if (ch == 92) { semi = semi + 2; continue; }
+                semi = semi + 1;
+                if (ch == 34) { break; }
+            }
             continue;
         }
         if (ch == 47 && str_view_at(src_view, semi + 1) == 47) {
             while (semi < end && str_view_at(src_view, semi) != 10) { semi = semi + 1; }
             continue;
         }
-        if (ch == 34) { in_str = true; semi = semi + 1; continue; }
         if (ch == 40) { depth = depth + 1; }
         if (ch == 41) { depth = depth - 1; }
         if (ch == separator && depth == 0) { return semi; }
@@ -449,11 +482,64 @@ fn find_stmt_end(src_view: int, start: int, end: int): int {
     return semi;
 }
 
-fn append_inline_stmt(out: int, stmt: string, indent: string): int {
+fn expression_mentions(expr: string, name: string): bool {
+    if (str_contains(expr, name) == 0) { return false; }
+    let view: int = str_view(expr);
+    let size: int = str_view_len(view);
+    let i: int = 0;
+    while (i < size) {
+        i = skip_ws(view, i);
+        let ch: int = str_view_at(view, i);
+        if (ch == 34) { i = quoted_end(view, i, size); continue; }
+        if (is_ident(ch)) {
+            let start: int = i;
+            while (is_ident(str_view_at(view, i))) { i = i + 1; }
+            if (i - start == str_len(name) && starts_at(view, start, name)) { return true; }
+        } else { i = i + 1; }
+    }
+    return false;
+}
+
+// Pick a prefix absent from the whole source. Each added digit eliminates
+// at least half the remaining occurrences, including user-chosen lookalikes.
+fn initializer_prefix(src: string): string {
+    let prefix: string = "__forge_init_";
+    if (str_contains(src, prefix) == 0) { return prefix; }
+    let view: int = str_view(src);
+    while (true) {
+        let zero_prefix: string = str_concat(prefix, "0");
+        if (str_contains(src, zero_prefix) == 0) { return zero_prefix; }
+        let one_prefix: string = str_concat(prefix, "1");
+        if (str_contains(src, one_prefix) == 0) { return one_prefix; }
+        let zero: int = 0; let one: int = 0;
+        let i: int = 0;
+        while (i < str_view_len(view)) {
+            if (str_view_at(view, i) == 95 && starts_at(view, i, prefix)) {
+                let next: int = str_view_at(view, i + str_len(prefix));
+                if (next == 48) { zero = zero + 1; }
+                if (next == 49) { one = one + 1; }
+            }
+            i = i + 1;
+        }
+        if (zero <= one) { prefix = zero_prefix; } else { prefix = one_prefix; }
+    }
+}
+
+fn append_binding(out: int, indent: string, ty: string, name: string, value: string): int {
+    out = str_builder_append(out, indent);
+    out = str_builder_append(out, ty);
+    out = str_builder_append(out, " ");
+    out = str_builder_append(out, name);
+    out = str_builder_append(out, " = ");
+    out = str_builder_append(out, value);
+    return str_builder_append(out, ";\n");
+}
+
+fn append_inline_stmt(out: int, stmt: string, indent: string, prefix: string): int {
     stmt = str_trim(stmt);
     if (str_len(stmt) == 0) { return out; }
     let stmt_view: int = str_view(stmt);
-    if (starts_at(stmt_view, 0, "let ") == 1) {
+    if (starts_at(stmt_view, 0, "let ")) {
         let body: string = str_trim(str_sub(stmt, 4, str_len(stmt) - 4));
         let eq: int = 0;
         let j: int = 0;
@@ -475,14 +561,14 @@ fn append_inline_stmt(out: int, stmt: string, indent: string): int {
             if (colon > 0) {
                 ty = str_trim(str_sub(lhs, colon + 1, str_len(lhs) - colon - 1));
             }
-            out = str_builder_append(out, indent);
-            out = str_builder_append(out, forge_ctype(ty));
-            out = str_builder_append(out, " ");
-            out = str_builder_append(out, name);
-            out = str_builder_append(out, " = ");
-            out = str_builder_append(out, compile_expr(rhs));
-            out = str_builder_append(out, ";");
-            out = str_builder_append(out, nl());
+            let ctype: string = forge_ctype(ty);
+            let value: string = compile_expr(rhs);
+            if (expression_mentions(rhs, name)) {
+                let temporary: string = str_concat(prefix, name);
+                out = append_binding(out, indent, ctype, temporary, value);
+                value = temporary;
+            }
+            out = append_binding(out, indent, ctype, name, value);
         }
         return out;
     }
@@ -493,10 +579,7 @@ fn append_inline_stmt(out: int, stmt: string, indent: string): int {
     return out;
 }
 
-fn compile_block(src: string, start: int, end: int): string {
-    let src_view: int = str_view(src);
-    let out: int = str_builder();
-    out = str_builder_append(out, "");
+fn append_block(out: int, src_view: int, start: int, end: int, prefix: string): int {
     let i: int = start;
     while (i < end) {
         i = skip_ws(src_view, i);
@@ -506,17 +589,17 @@ fn compile_block(src: string, start: int, end: int): string {
             let close: int = matching_brace(src_view, i);
             out = str_builder_append(out, "    {");
             out = str_builder_append(out, nl());
-            out = str_builder_append(out, compile_block(src, i + 1, close));
+            out = append_block(out, src_view, i + 1, close, prefix);
             out = str_builder_append(out, "    }");
             out = str_builder_append(out, nl());
             i = close + 1;
             continue;
         }
 
-        if (starts_at(src_view, i, "let ") == 1) {
+        if (starts_at(src_view, i, "let ")) {
             let semi: int = find_stmt_end(src_view, i + 4, end);
             let stmt: string = str_view_sub(src_view, i, semi - i);
-            out = append_inline_stmt(out, stmt, "    ");
+            out = append_inline_stmt(out, stmt, "    ", prefix);
             i = semi + 1;
             continue;
         }
@@ -533,7 +616,7 @@ fn compile_block(src: string, start: int, end: int): string {
             out = str_builder_append(out, compile_expr(cond));
             out = str_builder_append(out, ") {");
             out = str_builder_append(out, nl());
-            out = str_builder_append(out, compile_block(src, b0 + 1, b1));
+            out = append_block(out, src_view, b0 + 1, b1, prefix);
             out = str_builder_append(out, "    }");
             out = str_builder_append(out, nl());
             i = b1 + 1;
@@ -553,7 +636,7 @@ fn compile_block(src: string, start: int, end: int): string {
                     out = str_builder_append(out, compile_expr(econd));
                     out = str_builder_append(out, ") {");
                     out = str_builder_append(out, nl());
-                    out = str_builder_append(out, compile_block(src, eb0 + 1, eb1));
+                    out = append_block(out, src_view, eb0 + 1, eb1, prefix);
                     out = str_builder_append(out, "    }");
                     out = str_builder_append(out, nl());
                     i = eb1 + 1;
@@ -563,7 +646,7 @@ fn compile_block(src: string, start: int, end: int): string {
                     let e1: int = matching_brace(src_view, i);
                     out = str_builder_append(out, "    else {");
                     out = str_builder_append(out, nl());
-                    out = str_builder_append(out, compile_block(src, i + 1, e1));
+                    out = append_block(out, src_view, i + 1, e1, prefix);
                     out = str_builder_append(out, "    }");
                     out = str_builder_append(out, nl());
                     i = e1 + 1;
@@ -587,7 +670,7 @@ fn compile_block(src: string, start: int, end: int): string {
             out = str_builder_append(out, "    {");
             out = str_builder_append(out, nl());
             if (str_len(init) > 0) {
-                out = append_inline_stmt(out, init, "        ");
+                out = append_inline_stmt(out, init, "        ", prefix);
             }
             out = str_builder_append(out, "        for (; ");
             out = str_builder_append(out, compile_expr(cond));
@@ -595,7 +678,7 @@ fn compile_block(src: string, start: int, end: int): string {
             out = str_builder_append(out, compile_expr(step));
             out = str_builder_append(out, ") {");
             out = str_builder_append(out, nl());
-            out = str_builder_append(out, compile_block(src, b0 + 1, b1));
+            out = append_block(out, src_view, b0 + 1, b1, prefix);
             out = str_builder_append(out, "        }");
             out = str_builder_append(out, nl());
             out = str_builder_append(out, "    }");
@@ -616,14 +699,14 @@ fn compile_block(src: string, start: int, end: int): string {
             out = str_builder_append(out, compile_expr(cond));
             out = str_builder_append(out, ") {");
             out = str_builder_append(out, nl());
-            out = str_builder_append(out, compile_block(src, b0 + 1, b1));
+            out = append_block(out, src_view, b0 + 1, b1, prefix);
             out = str_builder_append(out, "    }");
             out = str_builder_append(out, nl());
             i = b1 + 1;
             continue;
         }
 
-        if (keyword_at(src_view, i, "return") == 1) {
+        if (keyword_at(src_view, i, "return")) {
             i = i + 6;
             let semi: int = find_stmt_end(src_view, i, end);
             let val: string = str_trim(str_view_sub(src_view, i, semi - i));
@@ -635,14 +718,14 @@ fn compile_block(src: string, start: int, end: int): string {
             continue;
         }
 
-        if (keyword_at(src_view, i, "break") == 1) {
+        if (keyword_at(src_view, i, "break")) {
             out = str_builder_append(out, "    break;");
             out = str_builder_append(out, nl());
             i = find_stmt_end(src_view, i, end) + 1;
             continue;
         }
 
-        if (keyword_at(src_view, i, "continue") == 1) {
+        if (keyword_at(src_view, i, "continue")) {
             out = str_builder_append(out, "    continue;");
             out = str_builder_append(out, nl());
             i = find_stmt_end(src_view, i, end) + 1;
@@ -657,9 +740,7 @@ fn compile_block(src: string, start: int, end: int): string {
             out = str_builder_append(out, compile_expr(scr));
             out = str_builder_append(out, ";");
             out = str_builder_append(out, nl());
-            out = str_builder_append(out, "    if (0) {");
-            out = str_builder_append(out, nl());
-            out = append_match_arms(out, src, b0 + 1, b1);
+            out = append_match_arms(out, src_view, b0 + 1, b1, prefix);
             out = str_builder_append(out, "    }");
             out = str_builder_append(out, nl());
             out = str_builder_append(out, "    }");
@@ -668,7 +749,7 @@ fn compile_block(src: string, start: int, end: int): string {
             continue;
         }
 
-        if (keyword_at(src_view, i, "println") == 1 && str_view_at(src_view, skip_ws(src_view, i + 7)) == 40) {
+        if (keyword_at(src_view, i, "println") && str_view_at(src_view, skip_ws(src_view, i + 7)) == 40) {
             let semi: int = find_stmt_end(src_view, i, end);
             let line: string = str_trim(str_view_sub(src_view, i, semi - i));
             out = str_builder_append(out, emit_println_stmt(line));
@@ -686,7 +767,7 @@ fn compile_block(src: string, start: int, end: int): string {
         }
         i = semi + 1;
     }
-    return str_builder_finish(out);
+    return out;
 }
 
 fn compile_params(params: string): string {
@@ -721,7 +802,7 @@ fn compile_params(params: string): string {
     return str_builder_finish(out);
 }
 
-fn compile_fn_decl(name: string, params: string, ret: string): string {
+fn compile_fn_signature(name: string, params: string, ret: string): string {
     let out: int = str_builder();
     out = str_builder_append(out, "static ");
     out = str_builder_append(out, forge_ctype(ret));
@@ -729,25 +810,7 @@ fn compile_fn_decl(name: string, params: string, ret: string): string {
     out = str_builder_append(out, name);
     out = str_builder_append(out, "(");
     out = str_builder_append(out, compile_params(params));
-    out = str_builder_append(out, ");");
-    out = str_builder_append(out, nl());
-    return str_builder_finish(out);
-}
-
-fn compile_fn_def(name: string, params: string, ret: string, body: string): string {
-    let out: int = str_builder();
-    out = str_builder_append(out, "static ");
-    out = str_builder_append(out, forge_ctype(ret));
-    out = str_builder_append(out, " ");
-    out = str_builder_append(out, name);
-    out = str_builder_append(out, "(");
-    out = str_builder_append(out, compile_params(params));
-    out = str_builder_append(out, ") {");
-    out = str_builder_append(out, nl());
-    out = str_builder_append(out, compile_block(body, 0, str_len(body)));
-    out = str_builder_append(out, "}");
-    out = str_builder_append(out, nl());
-    out = str_builder_append(out, nl());
+    out = str_builder_append(out, ")");
     return str_builder_finish(out);
 }
 
@@ -770,7 +833,7 @@ fn compile_consts(src: string): string {
             continue;
         }
         if (ch == 34) { in_str = true; i = i + 1; continue; }
-        if ((i == 0 || str_view_at(src_view, i - 1) == 10) && starts_at(src_view, i, "const ") == 1) {
+        if ((i == 0 || str_view_at(src_view, i - 1) == 10) && starts_at(src_view, i, "const ")) {
             let j: int = i + 6;
             let semi: int = find_stmt_end(src_view, j, str_view_len(src_view));
             let line: string = str_trim(str_view_sub(src_view, j, semi - j));
@@ -799,48 +862,27 @@ fn compile_consts(src: string): string {
     return str_builder_finish(out);
 }
 
-fn find_block_after_keyword(src: string, keyword: string): string {
-    let src_view: int = str_view(src);
-    let klen: int = str_len(keyword);
-    let i: int = 0;
-    let in_str: bool = false;
-    while (i < str_view_len(src_view) - klen) {
-        let ch: int = str_view_at(src_view, i);
-        if (in_str == true) {
-            if (ch == 92) { i = i + 2; continue; }
-            if (ch == 34) { in_str = false; }
-            i = i + 1;
-            continue;
-        }
-        if (ch == 47 && str_view_at(src_view, i + 1) == 47) {
-            while (i < str_view_len(src_view) && str_view_at(src_view, i) != 10) { i = i + 1; }
-            continue;
-        }
-        if (ch == 34) { in_str = true; i = i + 1; continue; }
-        if (str_view_matches(src_view, i, keyword)) {
-            let next: int = str_view_at(src_view, i + klen);
-            if (next == 32 || next == 123) {
-                let j: int = i + klen;
-                while (j < str_view_len(src_view)) {
-                    if (str_view_at(src_view, j) == 123) {
-                        let end: int = matching_brace(src_view, j);
-                        if (end > 0) {
-                            return str_view_sub(src_view, j + 1, end - j - 1);
-                        }
-                    }
-                    j = j + 1;
-                }
-            }
+fn main_body_at(view: int, after_keyword: int): string {
+    let next: int = str_view_at(view, after_keyword);
+    if (next != 32 && next != 123) { return ""; }
+    let i: int = after_keyword;
+    while (i < str_view_len(view)) {
+        if (str_view_at(view, i) == 123) {
+            let close: int = matching_brace(view, i);
+            if (close >= 0) { return str_view_sub(view, i + 1, close - i - 1); }
         }
         i = i + 1;
     }
     return "";
 }
 
-fn compile_functions_to(src: string, path: string): int {
-    let src_view: int = str_view(src);
+// Return the validated main declaration's byte offset, or -1 on failure.
+fn compile_functions_to(src_view: int, path: string, prefix: string): int {
     let i: int = 0;
     let in_str: bool = false;
+    let declarations: int = 0;
+    let definitions: int = 0;
+    let main_offset: int = -1;
     while (i < str_view_len(src_view)) {
         let ch: int = str_view_at(src_view, i);
         if (in_str == true) {
@@ -854,7 +896,10 @@ fn compile_functions_to(src: string, path: string): int {
             continue;
         }
         if (ch == 34) { in_str = true; i = i + 1; continue; }
-        if ((i == 0 || str_view_at(src_view, i - 1) == 10) && starts_at(src_view, i, "fn ") == 1) {
+        if (main_offset < 0 && ((ch == 110 && starts_at(src_view, i, "native main")) || (ch == 112 && starts_at(src_view, i, "process main")))) {
+            main_offset = i;
+        }
+        if ((i == 0 || str_view_at(src_view, i - 1) == 10) && starts_at(src_view, i, "fn ")) {
             i = i + 3;
             let name_start: int = i;
             while (i < str_view_len(src_view) && str_view_at(src_view, i) != 40) { i = i + 1; }
@@ -868,68 +913,58 @@ fn compile_functions_to(src: string, path: string): int {
             while (b0 < str_view_len(src_view) && str_view_at(src_view, b0) != 123) { b0 = b0 + 1; }
             let ret: string = str_trim(str_view_sub(src_view, ret_start, b0 - ret_start));
             let b1: int = matching_brace(src_view, b0);
-            if (fs_append(path, compile_fn_decl(name, params, ret)) == 0) { return 0; }
+            let signature: string = compile_fn_signature(name, params, ret);
+            if (str_len(signature) == 0) { return -1; }
+            if (declarations == 0) {
+                declarations = str_builder();
+                definitions = str_builder();
+            }
+            declarations = str_builder_append(declarations, signature);
+            declarations = str_builder_append(declarations, ";\n");
+            definitions = str_builder_append(definitions, signature);
+            definitions = str_builder_append(definitions, " {\n");
+            definitions = append_block(definitions, src_view, b0 + 1, b1, prefix);
+            definitions = str_builder_append(definitions, "}\n\n");
+            if (declarations == 0 || definitions == 0) { return -1; }
             i = b1 + 1;
             continue;
         }
         i = i + 1;
     }
-    if (fs_append(path, nl()) == 0) { return 0; }
-    i = 0;
-    in_str = false;
-    while (i < str_view_len(src_view)) {
-        let ch: int = str_view_at(src_view, i);
-        if (in_str == true) {
-            if (ch == 92) { i = i + 2; continue; }
-            if (ch == 34) { in_str = false; }
-            i = i + 1;
-            continue;
-        }
-        if (ch == 47 && str_view_at(src_view, i + 1) == 47) {
-            while (i < str_view_len(src_view) && str_view_at(src_view, i) != 10) { i = i + 1; }
-            continue;
-        }
-        if (ch == 34) { in_str = true; i = i + 1; continue; }
-        if ((i == 0 || str_view_at(src_view, i - 1) == 10) && starts_at(src_view, i, "fn ") == 1) {
-            i = i + 3;
-            let name_start: int = i;
-            while (i < str_view_len(src_view) && str_view_at(src_view, i) != 40) { i = i + 1; }
-            let name: string = str_trim(str_view_sub(src_view, name_start, i - name_start));
-            let p1: int = matching_paren(src_view, i);
-            let params: string = str_view_sub(src_view, i + 1, p1 - i - 1);
-            let colon: int = p1 + 1;
-            while (colon < str_view_len(src_view) && str_view_at(src_view, colon) != 58) { colon = colon + 1; }
-            let ret_start: int = colon + 1;
-            let b0: int = ret_start;
-            while (b0 < str_view_len(src_view) && str_view_at(src_view, b0) != 123) { b0 = b0 + 1; }
-            let ret: string = str_trim(str_view_sub(src_view, ret_start, b0 - ret_start));
-            let b1: int = matching_brace(src_view, b0);
-            let body: string = str_view_sub(src_view, b0 + 1, b1 - b0 - 1);
-            if (fs_append(path, compile_fn_def(name, params, ret, body)) == 0) { return 0; }
-            i = b1 + 1;
-            continue;
-        }
-        i = i + 1;
+    if (declarations == 0) {
+        if (fs_append(path, nl()) == 0) { return -1; }
+        return main_offset;
     }
-    return 1;
+    declarations = str_builder_char(declarations, 10);
+    let prototypes: string = str_builder_finish(declarations);
+    let bodies: string = str_builder_finish(definitions);
+    if (str_len(prototypes) == 0 || str_len(bodies) == 0) { return -1; }
+    if (fs_append(path, prototypes) == 0 || fs_append(path, bodies) == 0) { return -1; }
+    return main_offset;
 }
 
 fn compile_source_to(path: string, src: string, imports: int): int {
     if (fs_write(path, emit_header(imports)) == 0) { return 0; }
     if (fs_append(path, compile_consts(src)) == 0) { return 0; }
-    if (compile_functions_to(src, path) == 0) { return 0; }
-    let native_body: string = find_block_after_keyword(src, "native main");
-    let process_body: string = find_block_after_keyword(src, "process main");
-
-    if (str_len(native_body) > 0) {
-        let init: string = compile_block(native_body, 0, str_len(native_body));
+    let view: int = str_view(src);
+    let prefix: string = initializer_prefix(src);
+    let main_start: int = compile_functions_to(view, path, prefix);
+    if (main_start < 0) { return 0; }
+    let is_native: bool = str_view_at(view, main_start) == 110;
+    let keyword_len: int = 12;
+    if (is_native) { keyword_len = 11; }
+    let body: string = main_body_at(view, main_start + keyword_len);
+    if (str_len(body) == 0) {
+        if (fs_append(path, "int main(void) { return 0; }") == 0) { return 0; }
+        return fs_append(path, nl());
+    }
+    if (is_native) {
         let tail: int = str_builder();
-    tail = str_builder_append(tail, "");
         tail = str_builder_append(tail, "int main(int argc, char **argv) {");
         tail = str_builder_append(tail, nl());
         tail = str_builder_append(tail, "    fr_os_set_args(argc, argv);");
         tail = str_builder_append(tail, nl());
-        tail = str_builder_append(tail, init);
+        tail = append_block(tail, str_view(body), 0, str_len(body), prefix);
         tail = str_builder_append(tail, "    return 0;");
         tail = str_builder_append(tail, nl());
         tail = str_builder_append(tail, "}");
@@ -938,20 +973,12 @@ fn compile_source_to(path: string, src: string, imports: int): int {
         return 1;
     }
 
-    if (str_len(process_body) == 0) {
-        if (fs_append(path, "int main(void) { return 0; }") == 0) { return 0; }
-        if (fs_append(path, nl()) == 0) { return 0; }
-        return 1;
-    }
-
-    let init: string = compile_block(process_body, 0, str_len(process_body));
     let tail: int = str_builder();
-    tail = str_builder_append(tail, "");
     tail = str_builder_append(tail, "static void main_init(fr_process_t *proc) {");
     tail = str_builder_append(tail, nl());
     tail = str_builder_append(tail, "    (void)proc;");
     tail = str_builder_append(tail, nl());
-    tail = str_builder_append(tail, init);
+    tail = append_block(tail, str_view(body), 0, str_len(body), prefix);
     tail = str_builder_append(tail, "}");
     tail = str_builder_append(tail, nl());
     tail = str_builder_append(tail, nl());
@@ -985,6 +1012,23 @@ fn compile_source_to(path: string, src: string, imports: int): int {
 
 // The self-hosted compiler deliberately accepts a documented language subset.
 // Validate structure before the bounded transpiler scans for declarations.
+fn report_span(view: int, start: int, end: int): void {
+    let line: int = 1;
+    let column: int = 1;
+    let i: int = 0;
+    eprint("forge-fg: location: ");
+    while (i <= end) {
+        if (i == start || i == end) {
+            eprint(str_from_int(line)); eprint(":"); eprint(str_from_int(column));
+            if (i == start) { eprint("-"); }
+        }
+        if (str_view_at(view, i) == 10) { line = line + 1; column = 1; }
+        else { column = column + 1; }
+        i = i + 1;
+    }
+    eprintln("");
+}
+
 fn source_error(message: string): int {
     eprintln(str_concat("forge-fg: ", message));
     return 0;
@@ -1006,23 +1050,33 @@ fn validate_println_args(view: int, open: int): int {
 
 fn validate_match(view: int, start: int, end: int): bool {
     let open: int = find_separator_at(view, start + 5, end, 123);
-    if (open < 0 || skip_ws(view, start + 5) >= open) { return source_error("match requires a value and block"); }
+    if (open < 0 || skip_ws(view, start + 5) >= open) { return bool(source_error("match requires a value and block")); }
     let close: int = matching_brace(view, open);
-    if (close < 0) { return source_error("unmatched match block"); }
+    if (close < 0) { return bool(source_error("unmatched match block")); }
     let i: int = skip_ws(view, open + 1);
     while (i < close) {
         let pattern_end: int = match_pattern_end(view, i, close);
-        if (pattern_end < 0) { return source_error("match pattern must be a nonnegative 64-bit decimal integer or _"); }
+        if (pattern_end < 0) { return bool(source_error("match pattern must be a nonnegative 64-bit decimal integer or _")); }
         let arrow: int = skip_ws(view, pattern_end);
-        if (str_view_at(view, arrow) != 61 || str_view_at(view, arrow + 1) != 62) { return source_error("match pattern requires =>"); }
+        if (str_view_at(view, arrow) != 61 || str_view_at(view, arrow + 1) != 62) { return bool(source_error("match pattern requires =>")); }
         let body: int = skip_ws(view, arrow + 2);
         let next: int = statement_end(view, body, close, 0);
-        if (next < 0) { return source_error("match arm requires a complete statement or block"); }
+        if (next < 0) { return bool(source_error("match arm requires a complete statement or block")); }
         let after: int = skip_ws(view, next);
-        if (str_view_at(view, i) == 95 && after < close) { return source_error("match arm '_' must be last"); }
+        if (str_view_at(view, i) == 95 && after < close) { return bool(source_error("match arm '_' must be last")); }
         i = after;
     }
     return true;
+}
+
+fn unsupported_token(view: int, start: int, length: int): bool {
+    if (length == 4) { return starts_at(view, start, "enum"); }
+    if (length == 5) {
+        return starts_at(view, start, "spawn") || starts_at(view, start, "yield") ||
+               starts_at(view, start, "await") || starts_at(view, start, "float");
+    }
+    if (length == 6) { return starts_at(view, start, "extern") || starts_at(view, start, "struct"); }
+    return length == 9 && starts_at(view, start, "coroutine");
 }
 
 fn validate_bytes(src_view: int): int {
@@ -1059,27 +1113,32 @@ fn validate_bytes(src_view: int): int {
         if (ch == 58) {
             let type_start: int = skip_ws(src_view, i + 1);
             let type_end: int = type_start;
-            while (type_end < size && is_ident(str_view_at(src_view, type_end)) == 1) { type_end = type_end + 1; }
+            while (type_end < size && is_ident(str_view_at(src_view, type_end))) { type_end = type_end + 1; }
             let ty: string = str_view_sub(src_view, type_start, type_end - type_start);
-            if (supported_type(ty) == 0) { return source_error("unsupported type; self-hosted types are int, bool, string and void"); }
+            if (!supported_type(ty)) { return source_error("unsupported type; self-hosted types are int, bool, string and void"); }
         }
-        if (is_ident(ch) == 1 && (ch < 48 || ch > 57)) {
+        if (is_ident(ch) && (ch < 48 || ch > 57)) {
             let j: int = i + 1;
-            while (j < size && is_ident(str_view_at(src_view, j)) == 1) { j = j + 1; }
-            let token: string = str_view_sub(src_view, i, j - i);
-            if (str_eq(token, "match") && validate_match(src_view, i, size) == false) { return false; }
-            if (str_eq(token, "println")) {
+            while (j < size && is_ident(str_view_at(src_view, j))) { j = j + 1; }
+            let length: int = j - i;
+            if (length == 5 && starts_at(src_view, i, "match") && validate_match(src_view, i, size) == false) { return 0; }
+            if (length == 7 && starts_at(src_view, i, "println")) {
                 let open: int = skip_ws(src_view, j);
                 if (str_view_at(src_view, open) == 40 && validate_println_args(src_view, open) == 0) { return 0; }
             }
-            if (str_eq(token, "let")) {
+            if (length == 3 && starts_at(src_view, i, "let")) {
                 let semi: int = find_stmt_end(src_view, j, size);
                 if (semi >= size) { return source_error("missing binding semicolon"); }
                 let binding: string = str_view_sub(src_view, j, semi - j);
-                if (str_contains(binding, ":") == 0 || str_contains(binding, "=") == 0) { return source_error("self-hosted bindings require an explicit type and initializer"); }
+                if (str_contains(binding, ":") == 0 || str_contains(binding, "=") == 0) {
+                    let eq: int = skip_ws(src_view, identifier_end(src_view, skip_ws(src_view, j)));
+                    if (str_view_at(src_view, eq) == 61) { report_span(src_view, skip_ws(src_view, eq + 1), semi); }
+                    else { report_span(src_view, i, j); }
+                    return source_error("self-hosted bindings require an explicit type and initializer");
+                }
             }
-            if (str_eq(token, "coroutine") || str_eq(token, "spawn") || str_eq(token, "yield") || str_eq(token, "await") || str_eq(token, "extern") || str_eq(token, "struct") || str_eq(token, "enum") || str_eq(token, "float")) {
-                return source_error(str_concat("unsupported self-hosted token: ", token));
+            if (unsupported_token(src_view, i, length)) {
+                return source_error(str_concat("unsupported self-hosted token: ", str_view_sub(src_view, i, length)));
             }
             i = j;
             continue;
@@ -1097,10 +1156,11 @@ fn validate_source(src: string): int {
     let i: int = 0;
     let mains: int = 0;
     let imports: int = 1;
+    let constant_names: int = 0;
     while (i < size) {
         i = skip_ws(view, i);
         if (i >= size) { break; }
-        if (starts_at(view, i, "import ") == 1) {
+        if (starts_at(view, i, "import ")) {
             let semi: int = find_stmt_end(view, i, size);
             if (semi >= size) { return source_error("missing import semicolon"); }
             let module: string = str_trim(str_view_sub(view, i + 7, semi - i - 7));
@@ -1115,14 +1175,20 @@ fn validate_source(src: string): int {
             i = semi + 1;
             continue;
         }
-        if (starts_at(view, i, "const ") == 1) {
+        if (starts_at(view, i, "const ")) {
             if (i > 0 && str_view_at(view, i - 1) != 10) { return source_error("const declarations must start at the beginning of a line"); }
             let semi: int = find_stmt_end(view, i, size);
             if (semi >= size) { return source_error("missing const semicolon"); }
+            // Collect names before checking bindings, including forward declarations.
+            let start: int = skip_ws(view, i + 5);
+            if (constant_names == 0) { constant_names = str_builder(); }
+            constant_names = str_builder_append_view(constant_names, view, start, identifier_end(view, start) - start);
+            constant_names = str_builder_append(constant_names, ":;");
+            if (constant_names == 0) { return source_error("cannot collect constant names"); }
             i = semi + 1;
             continue;
         }
-        if (starts_at(view, i, "fn ") == 1) {
+        if (starts_at(view, i, "fn ")) {
             if (i > 0 && str_view_at(view, i - 1) != 10) { return source_error("fn declarations must start at the beginning of a line"); }
             let p0: int = i + 3;
             while (p0 < size && str_view_at(view, p0) != 40 && str_view_at(view, p0) != 123) { p0 = p0 + 1; }
@@ -1134,7 +1200,7 @@ fn validate_source(src: string): int {
             let b0: int = colon + 1;
             while (b0 < size && str_view_at(view, b0) != 123) { b0 = b0 + 1; }
             let ty: string = str_trim(str_view_sub(view, colon + 1, b0 - colon - 1));
-            if (supported_type(ty) == 0) { return source_error("unsupported function return type"); }
+            if (!supported_type(ty)) { return source_error("unsupported function return type"); }
             if (b0 >= size) { return source_error("missing function body"); }
             let b1: int = matching_brace(view, b0);
             if (b1 < 0) { return source_error("unmatched function body"); }
@@ -1142,8 +1208,8 @@ fn validate_source(src: string): int {
             continue;
         }
         let body_start: int = -1;
-        if (starts_at(view, i, "native main") == 1) { body_start = skip_ws(view, i + 11); }
-        if (starts_at(view, i, "process main") == 1) { body_start = skip_ws(view, i + 12); }
+        if (starts_at(view, i, "native main")) { body_start = skip_ws(view, i + 11); }
+        if (starts_at(view, i, "process main")) { body_start = skip_ws(view, i + 12); }
         if (body_start >= 0) {
             if (str_view_at(view, body_start) != 123) { return source_error("main requires a block"); }
             let end: int = matching_brace(view, body_start);
@@ -1156,7 +1222,11 @@ fn validate_source(src: string): int {
         return source_error("unsupported top-level declaration");
     }
     if (mains == 0) { return source_error("a native main or process main block is required"); }
-    if (validate_semantics(view) == false) { return 0; }
+    if (constant_names != 0) {
+        constant_names = str_view(str_builder_finish(constant_names));
+        if (str_view_len(constant_names) == 0) { return source_error("cannot collect constant names"); }
+    }
+    if (validate_semantics(view, constant_names) == false) { return 0; }
     return imports;
 }
 
@@ -1180,7 +1250,7 @@ fn semantic_numeric(ty: int): bool { return ty == 105 || ty == 98; }
 
 fn semantic_compatible(to: int, from: int): bool {
     if (to == 0 || from == 0 || to == 102 || from == 102) { return false; }
-    return to == from || (semantic_numeric(to) && semantic_numeric(from));
+    return to == from;
 }
 
 fn identifier_end(view: int, start: int): int {
@@ -1194,20 +1264,25 @@ fn identifier_end(view: int, start: int): int {
 fn semantic_name(name: string): bool {
     let keywords: string = ";process;coroutine;supervisor;spawn;send;recv;yield;on;receive;let;mut;fn;return;if;else;while;for;break;continue;struct;enum;native;extern;true;false;int;float;bool;string;void;ptr;restart;import;library;export;own;move;await;match;const;";
     if (str_len(name) == 0 || str_contains(keywords, str_concat(str_concat(";", name), ";"))) { return false; }
-    return str_eq(map_ident(name), name);
+    return bool(str_eq(map_ident(name), name));
 }
 
-// Return the payload offset of the last matching record (lexical shadowing).
-fn semantic_lookup(table: int, name: string): int {
-    let key: string = str_concat(name, ":");
-    let i: int = 0;
-    let found: int = -1;
-    while (i < str_view_len(table)) {
-        if (str_view_matches(table, i, key)) { found = i + str_len(key); }
-        while (i < str_view_len(table) && str_view_at(table, i) != 59) { i = i + 1; }
-        i = i + 1;
+// Walk complete records newest first so the first hit is the visible binding.
+fn semantic_lookup_before(table: int, name: string, end: int): int {
+    let name_len: int = str_len(name);
+    while (end > 0) {
+        let start: int = end - 1;
+        while (start > 0 && str_view_at(table, start - 1) != 59) { start = start - 1; }
+        if (name_len < end - start && str_view_at(table, start + name_len) == 58 && str_view_matches(table, start, name)) {
+            return start + name_len + 1;
+        }
+        end = start;
     }
-    return found;
+    return -1;
+}
+
+fn semantic_lookup(table: int, name: string): int {
+    return semantic_lookup_before(table, name, str_view_len(table));
 }
 
 fn semantic_local(env: string, name: string, ty: int): string {
@@ -1233,7 +1308,7 @@ fn semantic_builtins(module: string): string {
     return "";
 }
 
-fn semantic_params(view: int, start: int, end: int): string {
+fn semantic_params(view: int, start: int, end: int, constant_names: int): string {
     let env: string = "";
     let i: int = skip_ws(view, start);
     while (i < end) {
@@ -1241,7 +1316,7 @@ fn semantic_params(view: int, start: int, end: int): string {
         if (name_end == i) { semantic_error("parameter requires an identifier"); return "!"; }
         let name: string = str_view_sub(view, i, name_end - i);
         if (semantic_name(name) == false) { semantic_error("reserved parameter name"); return "!"; }
-        if (semantic_constant_named(view, name)) { semantic_error("constant shadowing is outside the self-hosted subset"); return "!"; }
+        if (semantic_lookup(constant_names, name) >= 0) { semantic_error("constant shadowing is outside the self-hosted subset"); return "!"; }
         if (semantic_lookup(str_view(env), name) >= 0) { semantic_error("duplicate parameter"); return "!"; }
         let colon: int = skip_ws(view, name_end);
         if (str_view_at(view, colon) != 58) { semantic_error("parameter requires a type"); return "!"; }
@@ -1271,24 +1346,6 @@ fn semantic_signature(params: string, ret: int): string {
     out = str_builder_char(out, ret);
     out = str_builder_char(out, 59);
     return str_builder_finish(out);
-}
-
-fn semantic_constant_named(view: int, name: string): bool {
-    let i: int = skip_ws(view, 0);
-    let end: int = str_view_len(view);
-    while (i < end) {
-        if (keyword_at(view, i, "const")) {
-            let start: int = skip_ws(view, i + 5);
-            let name_end: int = identifier_end(view, start);
-            if (str_eq(name, str_view_sub(view, start, name_end - start))) { return true; }
-            i = find_semi_at(view, i, end) + 1;
-        } else {
-            if (keyword_at(view, i, "import")) { i = find_semi_at(view, i, end) + 1; }
-            else { i = matching_brace(view, find_separator_at(view, i, end, 123)) + 1; }
-        }
-        i = skip_ws(view, i);
-    }
-    return false;
 }
 
 // Resolve constants against the global source, never against caller locals.
@@ -1337,7 +1394,10 @@ fn semantic_call(view: int, start: int, end: int, env: string, functions: int, d
         if (variadic == false) {
             let expected: int = str_view_at(functions, signature);
             if (expected == 58) { return semantic_error(str_concat("wrong argument count for: ", name)); }
-            if (semantic_compatible(expected, value) == false) { return semantic_error(str_concat("argument type mismatch for: ", name)); }
+            if (!(expected == 110 && semantic_numeric(value)) && !semantic_compatible(expected, value)) {
+                report_span(view, i, comma);
+                return semantic_error(str_concat("argument type mismatch for: ", name));
+            }
             signature = signature + 1;
         }
         i = skip_ws(view, comma + 1);
@@ -1396,6 +1456,10 @@ fn semantic_expr(view: int, start: int, end: int, env: string, functions: int, d
         let right: int = semantic_expr(view, split + width, end, env, functions, depth + 1);
         if (right == 0) { return 0; }
         if (semantic_numeric(left) == false || semantic_numeric(right) == false) { return semantic_error("non-numeric operand for operator"); }
+        if (weakest >= 3 && (left == 98 || right == 98)) {
+            let op: int = str_view_at(view, split);
+            if (left != right || (op != 61 && op != 33)) { return semantic_error("invalid bool operand"); }
+        }
         if (weakest <= 3) { return 98; }
         return 105;
     }
@@ -1403,7 +1467,7 @@ fn semantic_expr(view: int, start: int, end: int, env: string, functions: int, d
     if (ch == 45 || ch == 33) {
         let ty: int = semantic_expr(view, start + 1, end, env, functions, depth + 1);
         if (ty == 0) { return 0; }
-        if (semantic_numeric(ty) == false) { return semantic_error("non-numeric unary operand"); }
+        if ((ch == 33 && ty != 98) || (ch == 45 && ty != 105)) { return semantic_error("non-numeric unary operand"); }
         if (ch == 33) { return 98; }
         return 105;
     }
@@ -1446,14 +1510,14 @@ fn semantic_expr(view: int, start: int, end: int, env: string, functions: int, d
     return semantic_constant(view, name, functions, depth + 1);
 }
 
-fn semantic_binding(view: int, start: int, end: int, env: string, functions: int): string {
+fn semantic_binding(view: int, start: int, end: int, env: string, functions: int, constant_names: int): string {
     let name_start: int = skip_ws(view, start + 3);
     let name_end: int = identifier_end(view, name_start);
     let colon: int = skip_ws(view, name_end);
     if (name_end == name_start || str_view_at(view, colon) != 58) { semantic_error("binding requires a name and type"); return "!"; }
     let name: string = str_view_sub(view, name_start, name_end - name_start);
     if (semantic_name(name) == false) { semantic_error("reserved binding name"); return "!"; }
-    if (semantic_constant_named(view, name)) { semantic_error("constant shadowing is outside the self-hosted subset"); return "!"; }
+    if (semantic_lookup(constant_names, name) >= 0) { semantic_error("constant shadowing is outside the self-hosted subset"); return "!"; }
     let type_start: int = skip_ws(view, colon + 1);
     let type_end: int = identifier_end(view, type_start);
     let ty: int = semantic_type(str_view_sub(view, type_start, type_end - type_start));
@@ -1462,7 +1526,7 @@ fn semantic_binding(view: int, start: int, end: int, env: string, functions: int
     if (str_view_at(view, eq) != 61 || str_view_at(view, eq + 1) == 61) { semantic_error("binding requires an initializer"); return "!"; }
     let value: int = semantic_expr(view, eq + 1, end, env, functions, 0);
     if (value == 0) { return "!"; }
-    if (semantic_compatible(ty, value) == false) { semantic_error("initializer type mismatch"); return "!"; }
+    if (semantic_compatible(ty, value) == false) { report_span(view, skip_ws(view, eq + 1), end); semantic_error("initializer type mismatch"); return "!"; }
     return semantic_local("", name, ty);
 }
 
@@ -1479,12 +1543,12 @@ fn semantic_simple(view: int, start: int, end: int, env: string, functions: int)
         let name: string = str_view_sub(view, start, name_end - start);
         let locals: int = str_view(env);
         let local: int = semantic_lookup(locals, name);
-        if (local < 0) { return semantic_error(str_concat("assignment to unknown value: ", name)); }
+        if (local < 0) { return bool(semantic_error(str_concat("assignment to unknown value: ", name))); }
         let ty: int = str_view_at(locals, local);
         let value: int = semantic_expr(view, eq + size, end, env, functions, 0);
         if (value == 0) { return false; }
-        if (size == 2 && (semantic_numeric(ty) == false || semantic_numeric(value) == false)) { return semantic_error("non-numeric compound assignment"); }
-        if (semantic_compatible(ty, value) == false) { return semantic_error("assignment type mismatch"); }
+        if (size == 2 && (ty != 105 || value != 105)) { return bool(semantic_error("non-numeric compound assignment")); }
+        if (semantic_compatible(ty, value) == false) { return bool(semantic_error("assignment type mismatch")); }
         return true;
     }
     return semantic_expr(view, start, end, env, functions, 0) != 0;
@@ -1527,9 +1591,9 @@ fn semantic_truth(view: int, start: int, end: int): int {
     return -1;
 }
 
-fn semantic_statement(view: int, start: int, end: int, env: string, functions: int, ret: int, loops: int, depth: int): int {
+fn semantic_statement(view: int, start: int, end: int, env: string, functions: int, constant_names: int, ret: int, loops: int, depth: int): int {
     if (depth > 128) { semantic_error("statement nesting limit exceeded"); return -1; }
-    if (str_view_at(view, start) == 123) { return semantic_block(view, start + 1, end - 1, env, functions, ret, loops, depth + 1); }
+    if (str_view_at(view, start) == 123) { return semantic_block(view, start + 1, end - 1, env, functions, constant_names, ret, loops, depth + 1); }
     if (keyword_at(view, start, "if") || keyword_at(view, start, "while") || keyword_at(view, start, "for")) {
         let is_if: bool = keyword_at(view, start, "if");
         let is_for: bool = keyword_at(view, start, "for");
@@ -1548,7 +1612,7 @@ fn semantic_statement(view: int, start: int, end: int, env: string, functions: i
             let init: int = skip_ws(view, cond_start);
             if (init < semi1) {
                 if (keyword_at(view, init, "let")) {
-                    let binding: string = semantic_binding(view, init, semi1, env, functions);
+                    let binding: string = semantic_binding(view, init, semi1, env, functions, constant_names);
                     if (str_eq(binding, "!")) { return -1; }
                     env = str_concat(env, binding);
                 } else { if (semantic_simple(view, init, semi1, env, functions) == false) { return -1; } }
@@ -1563,7 +1627,7 @@ fn semantic_statement(view: int, start: int, end: int, env: string, functions: i
         let body_end: int = matching_brace(view, body) + 1;
         let body_loops: int = loops;
         if (is_if == false) { body_loops = loops + 1; }
-        let a: int = semantic_statement(view, body, body_end, env, functions, ret, body_loops, depth + 1);
+        let a: int = semantic_statement(view, body, body_end, env, functions, constant_names, ret, body_loops, depth + 1);
         if (a < 0) { return -1; }
         let truth: int = semantic_truth(view, cond_start, cond_end);
         if (is_if) {
@@ -1571,7 +1635,7 @@ fn semantic_statement(view: int, start: int, end: int, env: string, functions: i
             let next: int = skip_ws(view, body_end);
             if (next < end && keyword_at(view, next, "else")) {
                 next = skip_ws(view, next + 4);
-                b = semantic_statement(view, next, end, env, functions, ret, loops, depth + 1);
+                b = semantic_statement(view, next, end, env, functions, constant_names, ret, loops, depth + 1);
                 if (b < 0) { return -1; }
             }
             if (truth == 1) { return a; }
@@ -1589,7 +1653,7 @@ fn semantic_statement(view: int, start: int, end: int, env: string, functions: i
         let close: int = matching_brace(view, open);
         let value: int = semantic_expr(view, start + 5, open, env, functions, 0);
         if (value == 0) { return -1; }
-        if (semantic_numeric(value) == false) { semantic_error("match requires an integer value"); return -1; }
+        if (value != 105) { semantic_error("match requires an integer value"); return -1; }
         let exits: int = 0;
         let exhaustive: bool = false;
         let i: int = skip_ws(view, open + 1);
@@ -1598,7 +1662,7 @@ fn semantic_statement(view: int, start: int, end: int, env: string, functions: i
             let arrow: int = skip_ws(view, match_pattern_end(view, i, close));
             let body: int = skip_ws(view, arrow + 2);
             let next: int = statement_end(view, body, close, 0);
-            let arm: int = semantic_statement(view, body, next, env, functions, ret, loops, depth + 1);
+            let arm: int = semantic_statement(view, body, next, env, functions, constant_names, ret, loops, depth + 1);
             if (arm < 0) { return -1; }
             exits = flow_union(exits, arm); i = skip_ws(view, next);
         }
@@ -1622,14 +1686,14 @@ fn semantic_statement(view: int, start: int, end: int, env: string, functions: i
         return exits;
     }
     if (keyword_at(view, start, "let")) {
-        if (str_eq(semantic_binding(view, start, end - 1, env, functions), "!")) { return -1; }
+        if (str_eq(semantic_binding(view, start, end - 1, env, functions, constant_names), "!")) { return -1; }
         return 1;
     }
     if (semantic_simple(view, start, end - 1, env, functions) == false) { return -1; }
     return 1;
 }
 
-fn semantic_block(view: int, start: int, end: int, env: string, functions: int, ret: int, loops: int, depth: int): int {
+fn semantic_block(view: int, start: int, end: int, env: string, functions: int, constant_names: int, ret: int, loops: int, depth: int): int {
     if (depth > 128) { semantic_error("block nesting limit exceeded"); return -1; }
     let i: int = skip_ws(view, start);
     let exits: int = 1;
@@ -1640,7 +1704,7 @@ fn semantic_block(view: int, start: int, end: int, env: string, functions: int, 
         if (next < 0) { semantic_error("expected a complete statement or block"); return -1; }
         let flow: int = 1;
         if (keyword_at(view, i, "let")) {
-            let binding: string = semantic_binding(view, i, next - 1, env, functions);
+            let binding: string = semantic_binding(view, i, next - 1, env, functions, constant_names);
             if (str_eq(binding, "!")) { return -1; }
             let binding_view: int = str_view(binding);
             let name: string = str_view_sub(binding_view, 0, identifier_end(binding_view, 0));
@@ -1648,7 +1712,7 @@ fn semantic_block(view: int, start: int, end: int, env: string, functions: int, 
             declared = str_concat(declared, binding);
             env = str_concat(env, binding);
         } else {
-            flow = semantic_statement(view, i, next, env, functions, ret, loops, depth + 1);
+            flow = semantic_statement(view, i, next, env, functions, constant_names, ret, loops, depth + 1);
             if (flow < 0) { return -1; }
         }
         // Unreachable statements are still type/name checked.
@@ -1658,9 +1722,9 @@ fn semantic_block(view: int, start: int, end: int, env: string, functions: int, 
     return exits;
 }
 
-fn validate_semantics(view: int): bool {
+fn validate_semantics(view: int, constant_names: int): bool {
     let size: int = str_view_len(view);
-    let table: string = "println:*:v;print:s:v;print_int:i:v;print_str:s:v;eprint:s:v;eprintln:s:v;";
+    let table: string = "int:n:i;bool:n:b;println:*:v;print:s:v;print_int:i:v;print_str:s:v;eprint:s:v;eprintln:s:v;";
     let i: int = skip_ws(view, 0);
     // Collect all signatures first, allowing forward and mutually recursive calls.
     while (i < size) {
@@ -1676,11 +1740,11 @@ fn validate_semantics(view: int): bool {
                     let start: int = skip_ws(view, i + 3);
                     let name_end: int = identifier_end(view, start);
                     let paren: int = skip_ws(view, name_end);
-                    if (name_end == start || str_view_at(view, paren) != 40) { return semantic_error("function requires an identifier"); }
+                    if (name_end == start || str_view_at(view, paren) != 40) { return bool(semantic_error("function requires an identifier")); }
                     let name: string = str_view_sub(view, start, name_end - start);
-                    if (semantic_lookup(str_view(table), name) >= 0 || semantic_name(name) == false) { return semantic_error("duplicate or reserved function name"); }
+                    if (semantic_lookup(str_view(table), name) >= 0 || semantic_name(name) == false) { return bool(semantic_error("duplicate or reserved function name")); }
                     let close: int = matching_paren(view, paren);
-                    let params: string = semantic_params(view, paren + 1, close);
+                    let params: string = semantic_params(view, paren + 1, close, constant_names);
                     if (str_eq(params, "!")) { return false; }
                     let colon: int = skip_ws(view, close + 1);
                     let ret: int = semantic_type(str_trim(str_view_sub(view, colon + 1, open - colon - 1)));
@@ -1692,7 +1756,7 @@ fn validate_semantics(view: int): bool {
         i = skip_ws(view, i);
     }
     let functions: int = str_view(table);
-    let constants: string = "";
+    let constants_seen: int = 0;
     i = skip_ws(view, 0);
     while (i < size) {
         if (keyword_at(view, i, "import")) { i = find_semi_at(view, i, size) + 1; }
@@ -1702,13 +1766,13 @@ fn validate_semantics(view: int): bool {
                 let name_end: int = identifier_end(view, start);
                 let eq: int = skip_ws(view, name_end);
                 let semi: int = find_semi_at(view, i, size);
-                if (name_end == start || str_view_at(view, eq) != 61 || str_view_at(view, eq + 1) == 61) { return semantic_error("constant requires a name and initializer"); }
+                if (name_end == start || str_view_at(view, eq) != 61 || str_view_at(view, eq + 1) == 61) { return bool(semantic_error("constant requires a name and initializer")); }
                 let name: string = str_view_sub(view, start, name_end - start);
-                if (semantic_name(name) == false || semantic_lookup(functions, name) >= 0 || semantic_lookup(str_view(constants), name) >= 0) { return semantic_error("duplicate or reserved constant name"); }
-                constants = semantic_local(constants, name, 105);
+                if (semantic_name(name) == false || semantic_lookup(functions, name) >= 0 || semantic_lookup_before(constant_names, name, constants_seen) >= 0) { return bool(semantic_error("duplicate or reserved constant name")); }
+                constants_seen = constants_seen + name_end - start + 2;
                 let value: int = semantic_expr(view, eq + 1, semi, "", functions, 0);
                 if (value == 0) { return false; }
-                if (value == 118 || value == 102) { return semantic_error("constant requires a scalar value"); }
+                if (value == 118 || value == 102) { return bool(semantic_error("constant requires a scalar value")); }
                 i = semi + 1;
             } else {
                 let open: int = find_separator_at(view, i, size, 123);
@@ -1719,14 +1783,14 @@ fn validate_semantics(view: int): bool {
                 if (is_fn) {
                     let paren: int = skip_ws(view, identifier_end(view, skip_ws(view, i + 3)));
                     let params_end: int = matching_paren(view, paren);
-                    env = semantic_params(view, paren + 1, params_end);
+                    env = semantic_params(view, paren + 1, params_end, constant_names);
                     let colon: int = skip_ws(view, params_end + 1);
                     ret = semantic_type(str_trim(str_view_sub(view, colon + 1, open - colon - 1)));
                 }
                 if (keyword_at(view, i, "process")) { ret = 118; }
-                let exits: int = semantic_block(view, open + 1, close, env, functions, ret, 0, 0);
+                let exits: int = semantic_block(view, open + 1, close, env, functions, constant_names, ret, 0, 0);
                 if (exits < 0) { return false; }
-                if (is_fn && ret != 118 && has_flag(exits, 1)) { return semantic_error("reachable end of non-void function"); }
+                if (is_fn && ret != 118 && has_flag(exits, 1)) { return bool(semantic_error("reachable end of non-void function")); }
                 i = close + 1;
             }
         }
@@ -1802,7 +1866,7 @@ fn cli_value(index: int): string {
 fn build_native(cpath: string, output: string, cc: string, root: string, libs: string, imports: int): int {
     let command: int = os_command(cc);
     if (command == 0) { return cli_error("cannot allocate compiler command"); }
-    let ok: int = os_command_arg(command, "-std=c11");
+    let ok: bool = bool(os_command_arg(command, "-std=c11"));
     ok = ok && os_command_arg(command, "-O3");
     ok = ok && os_command_arg(command, "-I");
     ok = ok && os_command_arg(command, path_join(root, "include"));
@@ -1828,7 +1892,7 @@ fn build_native(cpath: string, output: string, cc: string, root: string, libs: s
         ok = ok && os_command_arg(command, "-pthread");
     }
     ok = ok && os_command_arg(command, "-lm");
-    if (ok == 0) { os_command_free(command); return cli_error("cannot append compiler argument"); }
+    if (!ok) { os_command_free(command); return cli_error("cannot append compiler argument"); }
     let status: int = os_command_run(command);
     os_command_free(command);
     if (status != 0) {
@@ -1895,9 +1959,9 @@ native main {
     if (emit_c == 1) {
         let generated: string = os_temp_file();
         if (str_len(generated) == 0) { return cli_error("cannot create temporary C file"); }
-        let written: int = compile_source_to(generated, src, imports) && compiler_output_publish(input, generated, output, 0);
+        let written: bool = compile_source_to(generated, src, imports) && compiler_output_publish(input, generated, output, 0);
         fs_remove(generated);
-        if (written == 0) { return cli_error(str_concat("cannot write C output: ", output)); }
+        if (!written) { return cli_error(str_concat("cannot write C output: ", output)); }
         return 0;
     }
     if (str_len(root) == 0) { root = os_getenv("FORGE_ROOT"); }

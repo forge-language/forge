@@ -63,6 +63,7 @@ class OwnershipExecutionTests(unittest.TestCase):
             if binary_header:
                 (work / 'indexapi.h').write_text(binary_header)
                 (work / 'libforge_indexapi.a').write_bytes(b'!<arch>\n')
+                (work / 'indexapi.fgsig').write_text('text s\nmutable s\nwords p\naddress p\nposition i\ncalls i\n')
                 extra = ['--lib-dir', str(work)]
             result = subprocess.run([config.forge, str(fg), '--emit-c', '-o', str(emitted), *extra],
                                     text=True, capture_output=True, timeout=20)
@@ -157,7 +158,7 @@ native main{
     {
         own let payload = move(payload);
         own let forwarded = move payload;
-        if(!same_address(alias, forwarded)){return 1;}
+        if(!bool(same_address(alias, forwarded))){return 1;}
         let dest:int=receiver();
         send dest,Text,move forwarded;
         if(verify_receiver(dest,alias)!=0){return 2;}

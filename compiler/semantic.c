@@ -1,4 +1,5 @@
 #include "semantic.h"
+#include <errno.h>
 #include "mod_registry.h"
 #include "function_index.h"
 #include "const_index.h"
@@ -77,14 +78,11 @@ static void error_at(SourceSpan span, ForgeStr name, const char *reason) {
 #define error(name, reason) error_at(location, name, reason)
 static ForgeType unknown(void) { ForgeType t = { .kind = UNKNOWN }; return t; }
 static bool numeric(ForgeType t) {
-    return t.kind == UNKNOWN || t.kind == TY_INT || t.kind == TY_FLOAT || t.kind == TY_BOOL;
+    return t.kind == TY_INT || t.kind == TY_FLOAT;
 }
 static bool compatible(ForgeType to, ForgeType from) {
     if (to.kind == FUNCTION_REFERENCE || from.kind == FUNCTION_REFERENCE) return false;
-    if (to.kind == UNKNOWN || from.kind == UNKNOWN) return true;
     if (to.kind == TY_FLOAT && numeric(from)) return true;
-    if ((to.kind == TY_INT || to.kind == TY_BOOL) &&
-        (from.kind == TY_INT || from.kind == TY_BOOL)) return true;
     return to.kind == from.kind &&
         (to.kind != TY_STRUCT || forge_str_eq(to.struct_name, from.struct_name));
 }
@@ -177,7 +175,7 @@ static StructDecl *owned_record(Check *c, ForgeType type, SourceSpan location, u
     c->record_states[index] = RECORD_VALUE;
     return record;
 }
-typedef enum { USE_VALUE, USE_SHARED_READ, USE_FIELD_BASE, USE_MOVE } ExprUse;
+typedef enum { USE_VALUE, USE_SHARED_READ, USE_FIELD_BASE, USE_MOVE, USE_ANNOTATED, USE_ASSIGN, USE_DISCARD } ExprUse;
 static ForgeType expression_mode(Check *, Expr *, ExprUse);
 static ForgeType expression(Check *c, Expr *e) { return expression_mode(c, e, USE_VALUE); }
 
@@ -228,7 +226,39 @@ static ForgeType constant_value(Check *c, ConstDecl *constant, ExprFacts *use) {
     c->expansion = parent;
     return type;
 }
+/* <module>.fgsig: one name and return-first STD_FN signature per line. */
+static bool binary_signature(const char *dir, ForgeStr module, ForgeStr name,
+                             char *signature, SourceSpan location) {
+    if (!dir) return false;
+    char path[4096], line[1024];
+    int n = snprintf(path, sizeof path, "%s/%.*s.fgsig", dir, (int)module.len, module.data);
+    if (n < 0 || (size_t)n >= sizeof path) error(module, "signature path too long for");
+    FILE *file = fopen(path, "r");
+    if (!file) {
+        if (errno == ENOENT) return false;
+        error(module, "cannot read signatures for");
+    }
+    bool found = false;
+    while (fgets(line, sizeof line, file)) {
+        if (!strchr(line, '\n') && !feof(file)) error(module, "invalid signature for");
+        char *key = strtok(line, " \t:\r\n");
+        if (!key || *key == '#') continue;
+        char *sig = strtok(NULL, " \t:\r\n");
+        if (!sig || !strchr("vibfsp", *sig) || sig[1 + strspn(sig + 1, "ibfsp")] ||
+            strtok(NULL, " \t\r\n")) error(module, "invalid signature for");
+        if (forge_str_eq(name, forge_str(key))) {
+            if (found) error(name, "duplicate signature for");
+            strcpy(signature, sig);
+            found = true;
+        }
+    }
+    if (ferror(file) || fclose(file)) error(module, "cannot read signatures for");
+    if (!found) error(name, "unknown function");
+    return true;
+}
+
 static ForgeType signature_type(char code) {
+    if (code == 'b') return forge_type_bool();
     switch (code) {
     case 'v': return forge_type_void();
     case 'i': return forge_type_int();
@@ -323,6 +353,13 @@ static void arguments(Check *c, ForgeStr name, Param *params, Expr **args, size_
     }
 }
 static ForgeType call(Check *c, Expr *site, ForgeStr module, ForgeStr name, Expr **args, size_t count, SourceSpan location) {
+    if (!module.len && (forge_str_eq(name, forge_str("int")) || forge_str_eq(name, forge_str("bool")))) {
+        if (count != 1) error(name, "wrong argument count for");
+        ForgeType arg = expression(c, args[0]);
+        if (arg.kind != TY_INT && arg.kind != TY_BOOL)
+            error_at(args[0]->span, name, "expected int or bool for");
+        return forge_str_eq(name, forge_str("int")) ? forge_type_int() : forge_type_bool();
+    }
     if (!module.len && (forge_str_eq(name, forge_str("thread_spawn")) ||
                         forge_str_eq(name, forge_str("thread_spawn_indexed")))) {
         if (c->loan_count) error(name, "cannot start threads during a shared borrow with");
@@ -380,6 +417,15 @@ static ForgeType call(Check *c, Expr *site, ForgeStr module, ForgeStr name, Expr
                 return forge_type_int();
         error_at(args[0]->span, args[0]->as.ident, "unknown process");
     }
+    bool binary = false;
+    if (module.len && !forge_import_is_file_module(c->program, module)) {
+        for (size_t i = 0; i < c->program->import_count; ++i)
+            if (forge_str_eq(module, c->program->imports[i]) && !forge_import_is_stdlib(module)) binary = true;
+    }
+    char signature[1024];
+    ForgeStdFn imported = {.signature = signature};
+    if (binary && binary_signature(c->program->binary_lib_dir, module, name, signature, location))
+        standard = &imported;
     bool println = expr_is_builtin_println(site);
     const ForgeStdFn *print = module.len || println ? NULL : forge_builtin_print(name);
     if (c->loan_count && !println) {
@@ -411,11 +457,6 @@ static ForgeType call(Check *c, Expr *site, ForgeStr module, ForgeStr name, Expr
             }
         }
         return println ? forge_type_void() : signature_type(standard->signature[0]);
-    }
-    bool binary = false;
-    if (module.len && !forge_import_is_file_module(c->program, module)) {
-        for (size_t i = 0; i < c->program->import_count; ++i)
-            if (forge_str_eq(module, c->program->imports[i]) && !forge_import_is_stdlib(module)) binary = true;
     }
     if (!binary) error(name, "unknown function");
     for (size_t i = 0; i < count; ++i) {
@@ -474,15 +515,19 @@ static ForgeType expression_mode(Check *c, Expr *e, ExprUse use) {
         t = call(c, e, e->as.qual_call.module, e->as.qual_call.name, e->as.qual_call.args, e->as.qual_call.arg_count, location); break;
     case EXPR_BINARY: {
         ForgeType a = expression(c, e->as.binary.left), b = expression(c, e->as.binary.right);
-        if (!numeric(a) || !numeric(b)) error(forge_str("operator"), "non-numeric operand for");
+        BinOp op = e->as.binary.op;
+        bool logical = op == BIN_AND || op == BIN_OR;
+        bool equality = (op == BIN_EQ || op == BIN_NE) && a.kind == TY_BOOL && b.kind == TY_BOOL;
+        if (!equality && ((!numeric(a) && !(logical && a.kind == TY_BOOL)) ||
+                          (!numeric(b) && !(logical && b.kind == TY_BOOL))))
+            error(forge_str("operator"), "non-numeric operand for");
         if (e->as.binary.op == BIN_MOD && (a.kind == TY_FLOAT || b.kind == TY_FLOAT))
             error(forge_str("%"), "non-integer operand for");
         if (e->as.binary.op < BIN_EQ)
             facts.native_generic = expr_facts(c->program, c->expansion, e->as.binary.left).native_generic ||
                                    expr_facts(c->program, c->expansion, e->as.binary.right).native_generic;
         t = e->as.binary.op >= BIN_EQ ? forge_type_bool() :
-            a.kind == TY_FLOAT || b.kind == TY_FLOAT ? forge_type_float() :
-            a.kind == UNKNOWN || b.kind == UNKNOWN ? unknown() : forge_type_int();
+            a.kind == TY_FLOAT || b.kind == TY_FLOAT ? forge_type_float() : forge_type_int();
         break;
     }
     case EXPR_RECV:
@@ -525,6 +570,8 @@ static ForgeType expression_mode(Check *c, Expr *e, ExprUse use) {
         error(forge_str("move"), "unsupported ownership move outside an owned declaration or string send for"); break;
     }
 done:
+    if (t.kind == UNKNOWN && use != USE_ANNOTATED && use != USE_ASSIGN && use != USE_DISCARD)
+        error_at(e->span, forge_str("binary call"), "explicit type annotation required for");
     facts.type = t;
     if (!c->expansion) e->facts = facts;
     else {
@@ -568,7 +615,9 @@ static void enter_edge(Check *c, const InitRank *state, size_t count) {
 }
 static void condition(Check *c, Expr *e) {
     SourceSpan location = e ? e->span : (SourceSpan){0};
-    if (e && !numeric(expression(c, e))) error(forge_str("condition"), "non-numeric");
+    if (!e) return;
+    ForgeType t = expression(c, e);
+    if (!numeric(t) && t.kind != TY_BOOL) error(forge_str("condition"), "non-numeric");
 }
 static int literal_truth(Expr *);
 static void statement(Check *, Stmt *);
@@ -625,9 +674,11 @@ static void statement(Check *c, Stmt *s) {
         } else if (init) {
             ForgeType value = s->let_flags.owned_ && init->kind == EXPR_MOVE
                 ? consume_owned(c, init->as.move_expr, s->as.let.type, s->as.let.name, init->span)
-                : expression(c, init);
+                : expression_mode(c, init, s->let_flags.annotated ? USE_ANNOTATED : USE_VALUE);
             if (owned_struct && value.kind == UNKNOWN)
                 error(s->as.let.name, "owned record requires an initializer with a known record type for");
+            if (value.kind == UNKNOWN && init->kind == EXPR_QUAL_CALL && s->let_flags.annotated)
+                init->facts.type = value = s->as.let.type;
             if (init->kind == EXPR_MOVE) init->type = value;
             require(s->as.let.type, value, s->as.let.name, init->span);
         }
@@ -648,15 +699,19 @@ static void statement(Check *c, Stmt *s) {
         if (l->shared) error(s->as.assign.name, "cannot overwrite during shared borrow of");
         s->decl_id = l->decl_id;
         s->as.assign.type = l->type;
-        ForgeType value = expression(c, s->as.assign.value);
+        ForgeType value = expression_mode(c, s->as.assign.value, USE_ASSIGN);
         if (l->owned && l->type.kind == TY_STRUCT && value.kind == UNKNOWN)
             error(s->as.assign.name, "owned record requires a value with a known record type for");
         require(l->type, value, s->as.assign.name, s->as.assign.value->span);
         c->initialized[l - c->locals] = c->loops + 1; break;
     }
-    case STMT_EXPR: expression(c, s->as.expr); break;
+    case STMT_EXPR: expression_mode(c, s->as.expr, USE_DISCARD); break;
     case STMT_RETURN:
-        require(c->result, expression(c, s->as.ret), forge_str("return"), s->as.ret ? s->as.ret->span : location);
+        /* Coroutines evaluate and discard their return expression. */
+        if (c->result.kind == UNKNOWN) {
+            if (expression(c, s->as.ret).kind == FUNCTION_REFERENCE)
+                error(forge_str("return"), "type mismatch for");
+        } else require(c->result, expression(c, s->as.ret), forge_str("return"), s->as.ret ? s->as.ret->span : location);
         c->reachable = false; break;
     case STMT_IF: {
         condition(c, s->as.if_stmt.cond);
@@ -716,7 +771,7 @@ static void statement(Check *c, Stmt *s) {
             consume_owned(c, s->as.send.value, forge_type_string(), forge_str("send"), location);
         } else {
             ForgeType value = expression(c, s->as.send.value);
-            if (value.kind!=TY_INT && value.kind!=TY_BOOL && value.kind!=UNKNOWN)
+            if (value.kind!=TY_INT)
                 error_at(s->as.send.value->span,forge_str("send"),"ordinary send requires an integer value for");
         }
         break;

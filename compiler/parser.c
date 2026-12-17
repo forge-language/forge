@@ -31,6 +31,11 @@ static void *reserve_declarations(void *items, size_t count, size_t *capacity,
     return forge_array_reserve(items, count, capacity, item_size, 8);
 }
 
+static bool match(Parser *p, TokenKind kind) {
+    Lexer *lx = p->lx;
+    return (!lx->has_current || lx->current.kind == kind) && lexer_match(lx, kind);
+}
+
 static void expect(Parser *p, TokenKind kind) {
     if (!lexer_match(p->lx, kind)) {
         parser_error(p, "unexpected token");
@@ -74,12 +79,11 @@ static Stmt *parse_assign(Parser *p, Token name_token) {
     ForgeStr name = token_str(name_token);
     if (lexer_match(p->lx, TOK_EQ)) {
         Stmt *s = stmt_assign(name, parse_expr(p));
-        s->span = parsed_span(p,name_token); s->focus = token_span(p,name_token); return s;
+        s->span = parsed_span(p,name_token); stmt_set_focus(s, token_span(p,name_token)); return s;
     }
     Token t = lexer_peek(p->lx);
-    TokenKind k = lexer_peek(p->lx).kind;
     BinOp op;
-    switch (k) {
+    switch (t.kind) {
     case TOK_PLUSEQ: op = BIN_ADD; break;
     case TOK_MINUSEQ: op = BIN_SUB; break;
     case TOK_STAREQ: op = BIN_MUL; break;
@@ -92,28 +96,29 @@ static Stmt *parse_assign(Parser *p, Token name_token) {
     lexer_next(p->lx);
     Expr *rhs = parse_expr(p);
     Expr *left = expr_ident(name);
-    left->span = left->focus = token_span(p,name_token);
-    Expr *value = expr_binary(op,left,rhs); value->focus = token_span(p,t);
+    left->span = token_span(p,name_token);
+    expr_set_focus(left, left->span);
+    Expr *value = expr_binary(op,left,rhs); expr_set_focus(value, token_span(p,t));
     Stmt *s = stmt_assign(name,value);
-    s->span = parsed_span(p,name_token); s->focus = token_span(p,name_token); return s;
+    s->span = parsed_span(p,name_token); stmt_set_focus(s, token_span(p,name_token)); return s;
 }
 
 static Expr *parse_postfix(Parser *p, Expr *e) {
     for (;;) {
-        if (lexer_match(p->lx, TOK_DOT)) {
+        if (match(p, TOK_DOT)) {
             Token field = lexer_peek(p->lx);
             expect(p, TOK_IDENT);
             SourceSpan base = e->span;
             e = expr_field(e, token_str(field));
             e->span = (SourceSpan){base.file, base.start, p->lx->last.end};
-            e->focus = token_span(p,field);
-        } else if (lexer_match(p->lx, TOK_LBRACKET)) {
+            expr_set_focus(e, token_span(p,field));
+        } else if (match(p, TOK_LBRACKET)) {
             Expr *idx = parse_expr(p);
             expect(p, TOK_RBRACKET);
             SourceSpan base = e->span;
             e = expr_index(e, idx);
             e->span = (SourceSpan){base.file, base.start, p->lx->last.end};
-            e->focus = idx->span;
+            expr_set_focus(e, idx->span);
         } else {
             break;
         }
@@ -129,40 +134,41 @@ static Expr *parse_ident_start_inner(Parser *p, ForgeStr name);
 static Expr *parse_ident_start(Parser *p, Token token) {
     Expr *e = parse_ident_start_inner(p, token_str(token));
     e->span = parsed_span(p,token);
-    if (!e->focus.file) e->focus = token_span(p,token);
+    if (!e->has_focus) expr_set_focus(e, token_span(p,token));
     if (e->kind == EXPR_FIELD && e->as.field.base) {
-        e->as.field.base->span = e->as.field.base->focus = token_span(p,token);
+        e->as.field.base->span = token_span(p,token);
+        expr_set_focus(e->as.field.base, e->as.field.base->span);
     }
     return e;
 }
 static Expr *parse_ident_start_inner(Parser *p, ForgeStr name) {
-    if (lexer_match(p->lx, TOK_DOT)) {
+    if (match(p, TOK_DOT)) {
         Token fn = lexer_peek(p->lx);
         expect(p, TOK_IDENT);
-        if (lexer_match(p->lx, TOK_LPAREN)) {
+        if (match(p, TOK_LPAREN)) {
             Expr **args = NULL;
             size_t n = 0, cap = 0;
-            if (!lexer_match(p->lx, TOK_RPAREN)) {
+            if (!match(p, TOK_RPAREN)) {
                 do {
                     args = forge_array_reserve(args, n, &cap, sizeof(*args), 4);
                     args[n++] = parse_expr(p);
-                } while (lexer_match(p->lx, TOK_COMMA));
+                } while (match(p, TOK_COMMA));
                 expect(p, TOK_RPAREN);
             }
             Expr *e = expr_qual_call(name, token_str(fn), args, n);
-            e->focus = token_span(p,fn); return e;
+            expr_set_focus(e, token_span(p,fn)); return e;
         }
         Expr *e = expr_field(expr_ident(name), token_str(fn));
-        e->focus = token_span(p,fn); return e;
+        expr_set_focus(e, token_span(p,fn)); return e;
     }
-    if (lexer_match(p->lx, TOK_LPAREN)) {
+    if (match(p, TOK_LPAREN)) {
         Expr **args = NULL;
         size_t n = 0, cap = 0;
-        if (!lexer_match(p->lx, TOK_RPAREN)) {
+        if (!match(p, TOK_RPAREN)) {
             do {
                 args = forge_array_reserve(args, n, &cap, sizeof(*args), 4);
                 args[n++] = parse_expr(p);
-            } while (lexer_match(p->lx, TOK_COMMA));
+            } while (match(p, TOK_COMMA));
             expect(p, TOK_RPAREN);
         }
         return expr_call(name, args, n);
@@ -174,7 +180,7 @@ static Expr *parse_primary_inner(Parser *p);
 static Expr *parse_primary(Parser *p) {
     Token start = lexer_peek(p->lx);
     Expr *e = parse_primary_inner(p);
-    if (!e->focus.file) e->focus = token_span(p,start);
+    if (!e->has_focus) expr_set_focus(e, token_span(p,start));
     e->span = parsed_span(p,start);
     return e;
 }
@@ -196,6 +202,10 @@ static Expr *parse_primary_inner(Parser *p) {
     case TOK_STRING:
         lexer_next(p->lx);
         return expr_string(token_str(t));
+    case TOK_KW_BOOL: case TOK_KW_INT:
+        lexer_next(p->lx);
+        if (lexer_peek_kind(p->lx) != TOK_LPAREN) parser_error(p, "expected conversion argument");
+        return parse_ident_start(p, t);
     case TOK_IDENT: {
         lexer_next(p->lx);
         return parse_ident_start(p, t);
@@ -223,108 +233,104 @@ static Expr *parse_unary(Parser *p) {
     }
     Token start = lexer_peek(p->lx);
     Expr *e;
-    if (lexer_match(p->lx, TOK_KW_MOVE)) {
+    if (match(p, TOK_KW_MOVE)) {
         e = parse_postfix(p, expr_move(parse_unary(p)));
-    } else if (lexer_match(p->lx, TOK_MINUS)) {
+    } else if (match(p, TOK_MINUS)) {
         e = parse_postfix(p, expr_binary(BIN_SUB, expr_int(0), parse_unary(p)));
-    } else if (lexer_match(p->lx, TOK_BANG)) {
+    } else if (match(p, TOK_BANG)) {
         e = parse_postfix(p, expr_binary(BIN_EQ, parse_unary(p), expr_bool(false)));
     } else {
         e = parse_postfix(p, parse_primary(p));
     }
     if (start.kind == TOK_KW_MOVE || start.kind == TOK_MINUS || start.kind == TOK_BANG) {
-        e->span = parsed_span(p,start); e->focus = token_span(p,start);
+        e->span = parsed_span(p,start); expr_set_focus(e, token_span(p,start));
     }
     p->expr_depth--;
     return e;
 }
 
-/* Each "_from" variant continues precedence-climbing from an already-parsed
- * left operand. This lets callers that had to hand-parse a leading operand
- * (e.g. parse_stmt's ident-led expression-statements) rejoin the normal
- * expression grammar instead of re-implementing a subset of it. */
 static Expr *parse_binary(Parser *p, Token token, BinOp op, Expr *left, Expr *right) {
     Expr *e = expr_binary(op,left,right);
-    e->focus = token_span(p,token);
+    expr_set_focus(e, token_span(p,token));
     return e;
 }
 
-static Expr *parse_mul_from(Parser *p, Expr *left) {
-    for (;;) {
-        Token token = lexer_peek(p->lx);
-        if (lexer_match(p->lx, TOK_STAR)) left = parse_binary(p, token, BIN_MUL, left, parse_unary(p));
-        else if (lexer_match(p->lx, TOK_SLASH)) left = parse_binary(p, token, BIN_DIV, left, parse_unary(p));
-        else if (lexer_match(p->lx, TOK_PERCENT)) left = parse_binary(p, token, BIN_MOD, left, parse_unary(p));
-        else break;
-    }
-    return left;
-}
-
 static Expr *parse_mul(Parser *p) {
-    return parse_mul_from(p, parse_unary(p));
-}
-
-static Expr *parse_add_from(Parser *p, Expr *left) {
-    left = parse_mul_from(p, left);
+    Expr *left = parse_unary(p);
     for (;;) {
         Token token = lexer_peek(p->lx);
-        if (lexer_match(p->lx, TOK_PLUS)) left = parse_binary(p, token, BIN_ADD, left, parse_mul(p));
-        else if (lexer_match(p->lx, TOK_MINUS)) left = parse_binary(p, token, BIN_SUB, left, parse_mul(p));
-        else break;
+        BinOp op;
+        switch (token.kind) {
+        case TOK_STAR: op = BIN_MUL; break;
+        case TOK_SLASH: op = BIN_DIV; break;
+        case TOK_PERCENT: op = BIN_MOD; break;
+        default: return left;
+        }
+        lexer_next(p->lx);
+        left = parse_binary(p, token, op, left, parse_unary(p));
     }
-    return left;
 }
 
 static Expr *parse_add(Parser *p) {
-    return parse_add_from(p, parse_mul(p));
-}
-
-static Expr *parse_cmp_from(Parser *p, Expr *left) {
-    left = parse_add_from(p, left);
+    Expr *left = parse_mul(p);
     for (;;) {
         Token token = lexer_peek(p->lx);
-        if (lexer_match(p->lx, TOK_EQEQ)) left = parse_binary(p, token, BIN_EQ, left, parse_add(p));
-        else if (lexer_match(p->lx, TOK_NE)) left = parse_binary(p, token, BIN_NE, left, parse_add(p));
-        else if (lexer_match(p->lx, TOK_LT)) left = parse_binary(p, token, BIN_LT, left, parse_add(p));
-        else if (lexer_match(p->lx, TOK_LE)) left = parse_binary(p, token, BIN_LE, left, parse_add(p));
-        else if (lexer_match(p->lx, TOK_GT)) left = parse_binary(p, token, BIN_GT, left, parse_add(p));
-        else if (lexer_match(p->lx, TOK_GE)) left = parse_binary(p, token, BIN_GE, left, parse_add(p));
-        else break;
+        BinOp op;
+        switch (token.kind) {
+        case TOK_PLUS: op = BIN_ADD; break;
+        case TOK_MINUS: op = BIN_SUB; break;
+        default: return left;
+        }
+        lexer_next(p->lx);
+        left = parse_binary(p, token, op, left, parse_mul(p));
     }
-    return left;
 }
 
 static Expr *parse_cmp(Parser *p) {
-    return parse_cmp_from(p, parse_add(p));
+    Expr *left = parse_add(p);
+    for (;;) {
+        Token token = lexer_peek(p->lx);
+        BinOp op;
+        switch (token.kind) {
+        case TOK_EQEQ: op = BIN_EQ; break;
+        case TOK_NE: op = BIN_NE; break;
+        case TOK_LT: op = BIN_LT; break;
+        case TOK_LE: op = BIN_LE; break;
+        case TOK_GT: op = BIN_GT; break;
+        case TOK_GE: op = BIN_GE; break;
+        default: return left;
+        }
+        lexer_next(p->lx);
+        left = parse_binary(p, token, op, left, parse_add(p));
+    }
 }
 
-static Expr *parse_and_from(Parser *p, Expr *left) {
-    left = parse_cmp_from(p, left);
-    while (lexer_peek(p->lx).kind == TOK_ANDAND) {
+static Expr *parse_and(Parser *p) {
+    Expr *left = parse_cmp(p);
+    while (lexer_peek_kind(p->lx) == TOK_ANDAND) {
         Token token = lexer_next(p->lx);
         left = parse_binary(p, token, BIN_AND, left, parse_cmp(p));
     }
     return left;
 }
 
-static Expr *parse_and(Parser *p) {
-    return parse_and_from(p, parse_cmp(p));
-}
-
-static Expr *parse_or_from(Parser *p, Expr *left) {
-    left = parse_and_from(p, left);
-    while (lexer_peek(p->lx).kind == TOK_OROR) {
+static Expr *parse_or(Parser *p) {
+    Expr *left = parse_and(p);
+    while (lexer_peek_kind(p->lx) == TOK_OROR) {
         Token token = lexer_next(p->lx);
         left = parse_binary(p, token, BIN_OR, left, parse_and(p));
     }
     return left;
 }
 
-static Expr *parse_or(Parser *p) {
-    return parse_or_from(p, parse_and(p));
-}
-
 static Expr *pipe_rhs_to_call(Expr *left, Expr *right, Parser *p) {
+    if (right->kind == EXPR_IDENT) {
+        ForgeStr name = right->as.ident;
+        right->kind = EXPR_CALL;
+        right->as.call.name = name;
+        right->as.call.args = NULL;
+        right->as.call.arg_count = 0;
+    }
     if (right->kind == EXPR_CALL) {
         size_t n = right->as.call.arg_count + 1;
         Expr **args = forge_calloc_array(n, sizeof(*args));
@@ -349,25 +355,16 @@ static Expr *pipe_rhs_to_call(Expr *left, Expr *right, Parser *p) {
         right->span.start = left->span.start;
         return right;
     }
-    if (right->kind == EXPR_IDENT) {
-        Expr *e = expr_call(right->as.ident, &left, 1);
-        e->span = (SourceSpan){left->span.file,left->span.start,right->span.end};
-        e->focus = right->focus; return e;
-    }
     parser_error(p, "pipe right-hand side must be a function call");
     return left;
 }
 
-static Expr *parse_pipe_from(Parser *p, Expr *left) {
-    left = parse_or_from(p, left);
-    while (lexer_match(p->lx, TOK_PIPE)) {
+static Expr *parse_pipe(Parser *p) {
+    Expr *left = parse_or(p);
+    while (match(p, TOK_PIPE)) {
         left = pipe_rhs_to_call(left, parse_or(p), p);
     }
     return left;
-}
-
-static Expr *parse_pipe(Parser *p) {
-    return parse_pipe_from(p, parse_or(p));
 }
 
 static Expr *parse_expr(Parser *p) {
@@ -393,7 +390,7 @@ static Block *parse_block(Parser *p) {
 
 static Stmt *parsed_let(Parser *p, Token name, bool mut, bool owned, ForgeType ty, Expr *init) {
     Stmt *s = stmt_let(mut,owned,token_str(name),ty,init);
-    s->focus = token_span(p,name); s->span = parsed_span(p,name); return s;
+    stmt_set_focus(s, token_span(p,name)); s->span = parsed_span(p,name); return s;
 }
 
 /* "borrow" remains an identifier in calls, declarations and assignments. */
@@ -407,69 +404,82 @@ static Stmt *parse_borrow_let(Parser *p, Token prefix) {
     expect(p, TOK_EQ);
     Expr *init = parse_expr(p);
     Stmt *s = parsed_let(p, name, false, false, ty, init);
-    s->as.let.borrowed_ = true;
+    s->let_flags.borrowed_ = true;
     return s;
 }
 
-static Stmt *parse_stmt_inner(Parser *p);
+static Stmt *parse_stmt_inner(Parser *p, TokenKind kind);
 static Stmt *parse_stmt(Parser *p) {
     if (++p->stmt_depth > FORGE_MAX_STMT_DEPTH)
         parser_error(p, "statement nesting too deep (maximum 512)");
     Token start = lexer_peek(p->lx);
-    Stmt *s = parse_stmt_inner(p);
+    Stmt *s = parse_stmt_inner(p, start.kind);
     s->span = parsed_span(p,start);
-    if (!s->focus.file) s->focus = token_span(p,start);
+    if (!s->has_focus) stmt_set_focus(s, token_span(p,start));
     p->stmt_depth--;
     return s;
 }
-static Stmt *parse_stmt_inner(Parser *p) {
-    if (lexer_match(p->lx, TOK_KW_BREAK)) {
+static Stmt *parse_stmt_inner(Parser *p, TokenKind kind) {
+    switch (kind) {
+    case TOK_KW_BREAK: {
+        lexer_next(p->lx);
         expect(p, TOK_SEMI);
         return stmt_break();
     }
-    if (lexer_match(p->lx, TOK_KW_CONTINUE)) {
+    case TOK_KW_CONTINUE: {
+        lexer_next(p->lx);
         expect(p, TOK_SEMI);
         return stmt_continue();
     }
-    if (lexer_match(p->lx, TOK_KW_OWN)) {
+    case TOK_KW_OWN: {
+        lexer_next(p->lx);
         expect(p, TOK_KW_LET);
         Token name = lexer_peek(p->lx);
         expect(p, TOK_IDENT);
         ForgeType ty = forge_type_string();
-        if (lexer_match(p->lx, TOK_COLON)) ty = parse_type(p);
+        bool annotated = lexer_match(p->lx, TOK_COLON);
+        if (annotated) ty = parse_type(p);
         Expr *init = NULL;
         if (lexer_match(p->lx, TOK_EQ)) init = parse_expr(p);
         expect(p, TOK_SEMI);
-        return parsed_let(p,name,false,true,ty,init);
+        Stmt *binding = parsed_let(p,name,false,true,ty,init);
+        binding->let_flags.annotated = annotated;
+        return binding;
     }
-    if (lexer_match(p->lx, TOK_KW_LET) || lexer_match(p->lx, TOK_KW_MUT)) {
+    case TOK_KW_LET: case TOK_KW_MUT: {
+        lexer_next(p->lx);
         bool mut = false;
-        if (lexer_peek(p->lx).kind == TOK_KW_MUT) {
+        if (lexer_peek_kind(p->lx) == TOK_KW_MUT) {
             mut = true;
             lexer_next(p->lx);
         }
         Token name = lexer_peek(p->lx);
         expect(p, TOK_IDENT);
         ForgeType ty = forge_type_int();
-        if (lexer_match(p->lx, TOK_COLON)) ty = parse_type(p);
+        bool annotated = lexer_match(p->lx, TOK_COLON);
+        if (annotated) ty = parse_type(p);
         Expr *init = NULL;
         if (lexer_match(p->lx, TOK_EQ)) init = parse_expr(p);
         expect(p, TOK_SEMI);
-        return parsed_let(p,name,mut,false,ty,init);
+        Stmt *binding = parsed_let(p,name,mut,false,ty,init);
+        binding->let_flags.annotated = annotated;
+        return binding;
     }
-    if (lexer_match(p->lx, TOK_KW_RETURN)) {
+    case TOK_KW_RETURN: {
+        lexer_next(p->lx);
         Expr *e = NULL;
-        if (lexer_peek(p->lx).kind != TOK_SEMI) e = parse_expr(p);
+        if (lexer_peek_kind(p->lx) != TOK_SEMI) e = parse_expr(p);
         expect(p, TOK_SEMI);
         return stmt_return(e);
     }
-    if (lexer_match(p->lx, TOK_KW_MATCH)) {
+    case TOK_KW_MATCH: {
+        lexer_next(p->lx);
         Expr *scrutinee = parse_expr(p);
         expect(p, TOK_LBRACE);
         MatchArm *arms = NULL, *tail = NULL;
         while (!lexer_match(p->lx, TOK_RBRACE)) {
             MatchArm *arm = forge_calloc_array(1, sizeof(*arm));
-            if (lexer_peek(p->lx).kind == TOK_INT) {
+            if (lexer_peek_kind(p->lx) == TOK_INT) {
                 Token t = lexer_next(p->lx);
                 arm->int_pat = t.int_val;
             } else {
@@ -482,7 +492,7 @@ static Stmt *parse_stmt_inner(Parser *p) {
             }
             expect(p, TOK_FAT_ARROW);
             Block *body;
-            if (lexer_peek(p->lx).kind == TOK_LBRACE) {
+            if (lexer_peek_kind(p->lx) == TOK_LBRACE) {
                 body = parse_block(p);
             } else {
                 body = forge_calloc_array(1, sizeof(*body));
@@ -494,14 +504,15 @@ static Stmt *parse_stmt_inner(Parser *p) {
         }
         return stmt_match(scrutinee, arms);
     }
-    if (lexer_match(p->lx, TOK_KW_IF)) {
+    case TOK_KW_IF: {
+        lexer_next(p->lx);
         expect(p, TOK_LPAREN);
         Expr *cond = parse_expr(p);
         expect(p, TOK_RPAREN);
         Block *then_br = parse_block(p);
         Block *else_br = NULL;
         if (lexer_match(p->lx, TOK_KW_ELSE)) {
-            if (lexer_peek(p->lx).kind == TOK_KW_IF) {
+            if (lexer_peek_kind(p->lx) == TOK_KW_IF) {
                 else_br = forge_calloc_array(1, sizeof(*else_br));
                 block_append(else_br, parse_stmt(p));
             } else {
@@ -510,17 +521,20 @@ static Stmt *parse_stmt_inner(Parser *p) {
         }
         return stmt_if(cond, then_br, else_br);
     }
-    if (lexer_match(p->lx, TOK_KW_WHILE)) {
+    case TOK_KW_WHILE: {
+        lexer_next(p->lx);
         expect(p, TOK_LPAREN);
         Expr *cond = parse_expr(p);
         expect(p, TOK_RPAREN);
         Block *body = parse_block(p);
         return stmt_while(cond, body);
     }
-    if (lexer_match(p->lx, TOK_KW_FOR)) {
+    case TOK_KW_FOR: {
+        lexer_next(p->lx);
         expect(p, TOK_LPAREN);
         Stmt *init = NULL;
-        if (lexer_peek(p->lx).kind == TOK_KW_LET || lexer_peek(p->lx).kind == TOK_KW_MUT || lexer_peek(p->lx).kind == TOK_KW_OWN) {
+        TokenKind init_kind = lexer_peek_kind(p->lx);
+        if (init_kind == TOK_KW_LET || init_kind == TOK_KW_MUT || init_kind == TOK_KW_OWN) {
             bool owned = lexer_match(p->lx, TOK_KW_OWN);
             bool mut = false;
             if (!owned) mut = lexer_match(p->lx, TOK_KW_MUT);
@@ -529,11 +543,14 @@ static Stmt *parse_stmt_inner(Parser *p) {
             Token name = lexer_peek(p->lx);
             expect(p, TOK_IDENT);
             ForgeType ty = owned ? forge_type_string() : forge_type_int();
-            if (lexer_match(p->lx, TOK_COLON)) ty = parse_type(p);
+            bool annotated = lexer_match(p->lx, TOK_COLON);
+            if (annotated) ty = parse_type(p);
             Expr *init_expr = NULL;
             if (lexer_match(p->lx, TOK_EQ)) init_expr = parse_expr(p);
-            init = parsed_let(p,name,mut,owned,ty,init_expr);
-        } else if (lexer_peek(p->lx).kind == TOK_IDENT) {
+            Stmt *binding = parsed_let(p,name,mut,owned,ty,init_expr);
+            binding->let_flags.annotated = annotated;
+            init = binding;
+        } else if (init_kind == TOK_IDENT) {
             Token name = lexer_peek(p->lx);
             lexer_next(p->lx);
             init = parse_borrow_let(p, name);
@@ -543,7 +560,7 @@ static Stmt *parse_stmt_inner(Parser *p) {
         Expr *cond = parse_expr(p);
         expect(p, TOK_SEMI);
         Stmt *step = NULL;
-        if (lexer_peek(p->lx).kind == TOK_IDENT) {
+        if (lexer_peek_kind(p->lx) == TOK_IDENT) {
             Token name = lexer_peek(p->lx);
             lexer_next(p->lx);
             step = parse_assign(p, name);
@@ -552,7 +569,8 @@ static Stmt *parse_stmt_inner(Parser *p) {
         Block *body = parse_block(p);
         return stmt_for(init, cond, step, body);
     }
-    if (lexer_match(p->lx, TOK_KW_SPAWN)) {
+    case TOK_KW_SPAWN: {
+        lexer_next(p->lx);
         Token name = lexer_peek(p->lx);
         expect(p, TOK_IDENT);
         expect(p, TOK_LPAREN);
@@ -567,9 +585,10 @@ static Stmt *parse_stmt_inner(Parser *p) {
         }
         expect(p, TOK_SEMI);
         Stmt *s = stmt_spawn(token_str(name),args,n);
-        s->focus = token_span(p,name); return s;
+        stmt_set_focus(s, token_span(p,name)); return s;
     }
-    if (lexer_match(p->lx, TOK_KW_SEND)) {
+    case TOK_KW_SEND: {
+        lexer_next(p->lx);
         Expr *target = parse_expr(p);
         expect(p, TOK_COMMA);
         Token tag_tok = lexer_peek(p->lx);
@@ -586,20 +605,22 @@ static Stmt *parse_stmt_inner(Parser *p) {
         memcpy(&tag, &tag_bits, sizeof(tag));
         return stmt_send(target, tag, value, move_val);
     }
-    if (lexer_match(p->lx, TOK_KW_YIELD)) {
+    case TOK_KW_YIELD: {
+        lexer_next(p->lx);
         expect(p, TOK_SEMI);
         return stmt_yield();
     }
-    if (lexer_match(p->lx, TOK_KW_AWAIT)) {
+    case TOK_KW_AWAIT: {
+        lexer_next(p->lx);
         Expr *e = parse_expr(p);
         expect(p, TOK_SEMI);
         return stmt_await(e);
     }
-    if (lexer_peek(p->lx).kind == TOK_LBRACE) {
+    case TOK_LBRACE: {
         Block *b = parse_block(p);
         return stmt_block(b);
     }
-    if (lexer_peek(p->lx).kind == TOK_IDENT) {
+    case TOK_IDENT: {
         Lexer saved = *p->lx;
         Token name = lexer_next(p->lx);
         Stmt *loan = parse_borrow_let(p, name);
@@ -607,7 +628,7 @@ static Stmt *parse_stmt_inner(Parser *p) {
             expect(p, TOK_SEMI);
             return loan;
         }
-        TokenKind next = lexer_peek(p->lx).kind;
+        TokenKind next = lexer_peek_kind(p->lx);
         if (next == TOK_EQ || next == TOK_PLUSEQ || next == TOK_MINUSEQ ||
             next == TOK_STAREQ || next == TOK_SLASHEQ || next == TOK_PERCENTEQ) {
             Stmt *s = parse_assign(p, name);
@@ -615,6 +636,9 @@ static Stmt *parse_stmt_inner(Parser *p) {
             return s;
         }
         *p->lx = saved;
+        break;
+    }
+    default: break;
     }
     Expr *e = parse_expr(p);
     expect(p, TOK_SEMI);
@@ -695,8 +719,8 @@ static ProcessDecl parse_process(Parser *p) {
     CoroDecl *coros = NULL;
     size_t coro_count = 0, coro_cap = 0;
 
-    while (lexer_peek(p->lx).kind != TOK_RBRACE) {
-        if (lexer_peek(p->lx).kind == TOK_KW_COROUTINE) {
+    while (lexer_peek_kind(p->lx) != TOK_RBRACE) {
+        if (lexer_peek_kind(p->lx) == TOK_KW_COROUTINE) {
             coros = forge_array_reserve(coros, coro_count, &coro_cap, sizeof(*coros), 4);
             coros[coro_count++] = parse_coroutine(p);
         } else if (lexer_match(p->lx, TOK_KW_ON)) {
@@ -734,7 +758,7 @@ static SupervisorDecl parse_supervisor(Parser *p) {
     sup.policy = SUP_RESTART_PROCESS;
     size_t child_capacity = 0;
 
-    while (lexer_peek(p->lx).kind != TOK_RBRACE) {
+    while (lexer_peek_kind(p->lx) != TOK_RBRACE) {
         if (lexer_match(p->lx, TOK_KW_RESTART)) {
             expect(p, TOK_COLON);
             Token pol = lexer_peek(p->lx);
@@ -768,7 +792,7 @@ static LibraryDecl parse_library(Parser *p) {
     lib.present = true;
     size_t import_capacity = 0, fn_capacity = 0;
 
-    while (lexer_peek(p->lx).kind != TOK_RBRACE) {
+    while (lexer_peek_kind(p->lx) != TOK_RBRACE) {
         if (lexer_match(p->lx, TOK_KW_IMPORT)) {
             Token mod = lexer_peek(p->lx);
             expect(p, TOK_IDENT);
@@ -798,7 +822,7 @@ static StructDecl parse_struct(Parser *p) {
 
     StructDecl sd = { .name = token_str(name) };
     Field *tail = NULL;
-    while (lexer_peek(p->lx).kind != TOK_RBRACE) {
+    while (lexer_peek_kind(p->lx) != TOK_RBRACE) {
         Token field_name = lexer_peek(p->lx);
         expect(p, TOK_IDENT);
         expect(p, TOK_COLON);
@@ -823,7 +847,7 @@ static EnumDecl parse_enum(Parser *p) {
     EnumDecl ed = { token_str(name), NULL };
     EnumVariant *tail = NULL;
     int64_t next_val = 0;
-    while (lexer_peek(p->lx).kind != TOK_RBRACE) {
+    while (lexer_peek_kind(p->lx) != TOK_RBRACE) {
         Token variant = lexer_peek(p->lx);
         expect(p, TOK_IDENT);
         int64_t val = next_val;
@@ -872,24 +896,24 @@ Program parse_program_named(Lexer *lx, const char *path) {
     size_t fn_capacity = 0, process_capacity = 0, const_capacity = 0;
     size_t supervisor_capacity = 0;
 
-    while (lexer_peek(p.lx).kind != TOK_EOF) {
+    for (;;) {
         Token t = lexer_peek(p.lx);
+        if (t.kind == TOK_EOF) break;
         if (t.kind == TOK_KW_IMPORT) {
             lexer_next(p.lx);
-            if (lexer_peek(p.lx).kind == TOK_STRING) {
-                Token path_tok = lexer_peek(p.lx);
+            Token import_token = lexer_peek(p.lx);
+            if (import_token.kind == TOK_STRING) {
                 lexer_next(p.lx);
                 expect(&p, TOK_SEMI);
                 prog.path_imports = reserve_declarations(prog.path_imports, prog.path_import_count,
                     &path_import_capacity, sizeof(*prog.path_imports));
-                prog.path_imports[prog.path_import_count++] = token_str(path_tok);
+                prog.path_imports[prog.path_import_count++] = token_str(import_token);
             } else {
-                Token mod = lexer_peek(p.lx);
                 expect(&p, TOK_IDENT);
                 expect(&p, TOK_SEMI);
                 prog.imports = reserve_declarations(prog.imports, prog.import_count,
                     &import_capacity, sizeof(*prog.imports));
-                prog.imports[prog.import_count++] = token_str(mod);
+                prog.imports[prog.import_count++] = token_str(import_token);
             }
         } else if (t.kind == TOK_KW_LIBRARY) {
             if (prog.library.present) parser_error(&p, "only one library per file");
