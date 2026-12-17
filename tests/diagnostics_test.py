@@ -212,6 +212,19 @@ native main { return pick("bad"); }
         self.check('native main {\nprintln("one\\\ntwo"); @;}', '@', phase='lex',
                    legacy_prefix="forge: unexpected character '@' at 3:8")
 
+    def test_deep_nesting_is_bounded_diagnostic(self):
+        depth = 100000
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'entry.fg'
+            path.write_text('fn f(): int { return ' + '(' * depth + '1' + ')' * depth +
+                            '; }\nprocess main { println(f()); }')
+            result = subprocess.run([config.forge, str(path), '--check', '--diagnostics-json'],
+                                    capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            diagnostics = [json.loads(line) for line in result.stderr.splitlines()]
+            self.assertEqual([d['message'] for d in diagnostics], ['expression nesting too deep'])
+            self.assertEqual(diagnostics[0]['phase'], 'parse')
+
     def test_unexpected_byte_is_valid_json(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'entry.fg'

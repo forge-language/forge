@@ -84,3 +84,19 @@ jobs:
           PYTHONUTF8=1 python3 tests/selfhost_test.py --forge "$PWD/build/bin/forge-stage2" --root "$PWD/build" --lib-dir "$PWD/build/lib" --cc cc \
             SelfHostedCompilerTests.test_native_filesystem_module_resolves_platform_archive \
             SelfHostedCompilerTests.test_native_output_uses_platform_effective_name
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFORGE_FUZZ=ON -DBUILD_TESTING=OFF
+      - run: cmake --build build --target fuzz_parse -j2
+      - name: Fuzz the front end for 60 seconds
+        run: |
+          mkdir -p "$RUNNER_TEMP/corpus"
+          cp tests/fuzz/corpus/fuzz_parse/* "$RUNNER_TEMP/corpus/"
+          build/bin/fuzz_parse "$RUNNER_TEMP/corpus" -max_total_time=60 -artifact_prefix="$RUNNER_TEMP/"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: ${{ runner.temp }}/crash-*

@@ -29,10 +29,20 @@ set(FORGE_SANITIZE "" CACHE STRING "Compiler sanitizers: address,undefined or th
 if(NOT FORGE_SANITIZE MATCHES "^(address,undefined|thread)?$")
     message(FATAL_ERROR "FORGE_SANITIZE must be address,undefined, thread, or empty")
 endif()
+option(FORGE_FUZZ "Build libFuzzer targets (Clang only)" OFF)
+option(FORGE_FUZZ_REPLAY "Replay fuzz corpora through the fuzz targets as tests, without libFuzzer" ON)
+if(FORGE_FUZZ AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    message(FATAL_ERROR "FORGE_FUZZ requires Clang with libFuzzer; CMAKE_C_COMPILER_ID is ${CMAKE_C_COMPILER_ID}")
+endif()
 # Generated programs link SDK archives outside CMake, without sanitizer runtimes.
+# Component fuzz targets belong to their own repositories' builds.
 set(FORGE_SANITIZE "")
+set(FORGE_FUZZ OFF)
+set(FORGE_FUZZ_REPLAY OFF)
 include(cmake/Dependencies.cmake)
 unset(FORGE_SANITIZE)
+unset(FORGE_FUZZ)
+unset(FORGE_FUZZ_REPLAY)
 
 # Assemble the build SDK from the two repositories' exported headers. Compiler
 # invocations and installed consumers use the same bin/include/lib layout.
@@ -72,6 +82,23 @@ add_executable(forge compiler/main.c compiler/semantic.c compiler/codegen.c comp
 target_include_directories(forge PRIVATE compiler "${FORGE_ROOT_DIR}/include")
 target_link_libraries(forge PRIVATE forge_ast forge_parser forge_optimizer forge_compiler_output forge_runtime)
 install(TARGETS forge RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+if(FORGE_FUZZ OR (FORGE_FUZZ_REPLAY AND BUILD_TESTING))
+    # Own copies of the front end, so only this target carries fuzzer flags.
+    add_executable(fuzz_parse tests/fuzz/fuzz_parse.c compiler/lexer.c compiler/parser.c
+        compiler/ast.c compiler/source.c compiler/semantic.c compiler/mod_registry.c)
+    target_include_directories(fuzz_parse PRIVATE compiler)
+    if(FORGE_FUZZ)
+        set(fuzz_flags -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+        target_compile_options(fuzz_parse PRIVATE ${fuzz_flags})
+        target_link_options(fuzz_parse PRIVATE ${fuzz_flags})
+    else()
+        target_sources(fuzz_parse PRIVATE tests/fuzz/replay_main.c)
+        file(GLOB fuzz_inputs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus/fuzz_parse/*"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/regressions/fuzz_parse/*")
+        add_test(NAME fuzz_parse_replay COMMAND fuzz_parse ${fuzz_inputs})
+    endif()
+endif()
 
 include(cmake/ForgeLibrary.cmake)
 forge_add_library(greeting "${CMAKE_CURRENT_SOURCE_DIR}/libs/greeting/greeting.fg")
