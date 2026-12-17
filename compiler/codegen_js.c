@@ -2,6 +2,7 @@
 #include "mod_registry.h"
 #include "function_index.h"
 #include <inttypes.h>
+#include <limits.h>
 #include <string.h>
 
 typedef struct {
@@ -10,11 +11,10 @@ typedef struct {
   ForgeStr module;
   unsigned indent;
   unsigned match_id;
-  ForgeStr locals[1024];
-  ForgeTypeKind local_types[1024];
-  size_t local_count;
+  uint32_t expansion;
   ForgeTypeKind return_type;
   ForgeFunctionIndex *module_functions;
+  ForgeStdLookup std;
 } JS;
 static void expression(JS *g, Expr *e);
 static void statements(JS *g, Stmt *s);
@@ -31,19 +31,6 @@ static FnDecl *module_fn(JS *g, ForgeStr module, ForgeStr name) {
     }
   return NULL;
 }
-/* One-based slot. Zero denotes a global. */
-static size_t local(JS *g, ForgeStr name_) {
-  for (size_t i = g->local_count; i; --i)
-    if (forge_str_eq(g->locals[i - 1], name_))
-      return i;
-  return 0;
-}
-static void add_local(JS *g, ForgeStr name_, ForgeTypeKind type) {
-  if (g->local_count == 1024)
-    forge_die("JavaScript function exceeds 1024 local bindings");
-  g->locals[g->local_count] = name_;
-  g->local_types[g->local_count++] = type;
-}
 static void converted_expression(JS *g, Expr *e, ForgeTypeKind type) {
   if (type == TY_FLOAT)
     fputs("Number(", g->out);
@@ -55,29 +42,53 @@ static void name(FILE *out, ForgeStr value) {
   fprintf(out, "fr_%.*s", (int)value.len, value.data);
 }
 static void value_name(JS *g, ForgeStr value, size_t slot) {
-  if (slot)
-    fprintf(g->out, "__v%zu", slot);
-  else
+  if (!slot) {
     name(g->out, value);
+    return;
+  }
+  static const char prefix[] = "__v";
+  char spelling[sizeof(prefix) - 1 + sizeof(slot) * CHAR_BIT];
+  char *end = spelling + sizeof(spelling);
+  char *start = end;
+  do {
+    *--start = (char)('0' + slot % 10);
+    slot /= 10;
+  } while (slot);
+  start -= sizeof(prefix) - 1;
+  memcpy(start, prefix, sizeof(prefix) - 1);
+  fwrite(start, 1, (size_t)(end - start), g->out);
 }
 static void quote(FILE *out, ForgeStr value) {
-  fputc('"', out);
+  static const char hex[] = "0123456789abcdef";
+  char buffer[256];
+  size_t used = 0;
+  buffer[used++] = '"';
   for (size_t i = 0; i < value.len; i++) {
+    if (sizeof(buffer) - used < 7) {
+      fwrite(buffer, 1, used, out);
+      used = 0;
+    }
     unsigned char c = (unsigned char)value.data[i];
     if (c == '"' || c == '\\') {
-      fputc('\\', out);
-      fputc(c, out);
+      buffer[used++] = '\\';
+      buffer[used++] = (char)c;
     } else if (c == 0xe2 && value.len - i >= 3 &&
                (unsigned char)value.data[i + 1] == 0x80 &&
                ((unsigned char)value.data[i + 2] == 0xa8 || (unsigned char)value.data[i + 2] == 0xa9)) {
-      fputs((unsigned char)value.data[i + 2] == 0xa8 ? "\\u2028" : "\\u2029", out);
+      memcpy(buffer + used, (unsigned char)value.data[i + 2] == 0xa8 ? "\\u2028" : "\\u2029", 6);
+      used += 6;
       i += 2;
-    } else if (c < 32)
-      fprintf(out, "\\u%04x", c);
-    else
-      fputc(c, out);
+    } else if (c < 32) {
+      memcpy(buffer + used, "\\u00", 4);
+      used += 4;
+      buffer[used++] = hex[c >> 4];
+      buffer[used++] = hex[c & 15];
+    } else {
+      buffer[used++] = (char)c;
+    }
   }
-  fputc('"', out);
+  buffer[used++] = '"';
+  fwrite(buffer, 1, used, out);
 }
 static void arguments(JS *g, Expr **args, size_t count) {
   fputc('(', g->out);
@@ -150,7 +161,19 @@ static void expression(JS *g, Expr *e) {
     quote(g->out, e->as.string_val);
     break;
   case EXPR_IDENT: {
-    size_t slot = local(g, e->as.ident);
+    ExprFacts facts = expr_facts(g->prog, g->expansion, e);
+    if (facts.expansion_id) {
+      Expr *value = g->prog->consts[facts.decl_id - 1].value;
+      if (value->kind <= EXPR_STRING) name(g->out, e->as.ident);
+      else {
+        uint32_t parent = g->expansion;
+        g->expansion = facts.expansion_id;
+        expression(g, value);
+        g->expansion = parent;
+      }
+      break;
+    }
+    size_t slot = facts.decl_id;
     if (!slot && g->module.len &&
         module_fn(g, g->module, e->as.ident))
       forge_emit_module_symbol(g->out, g->module, e->as.ident);
@@ -179,9 +202,9 @@ static void expression(JS *g, Expr *e) {
   }
   case EXPR_CALL: {
     ForgeStr fn = e->as.call.name;
-    const char *standard =
-        forge_std_c_name(fn, g->prog->imports, g->prog->import_count);
-    if (forge_str_eq(fn, forge_str("println")))
+    const char *standard = e->as.call.implicit_io_target;
+    if (!standard) standard = forge_std_lookup_c_name(&g->std, fn);
+    if (expr_is_builtin_println(e))
       fputs("__forge.println", g->out);
     else if (standard) {
       if (!supported_standard(standard)) {
@@ -213,13 +236,13 @@ static void expression(JS *g, Expr *e) {
     expression(g, e->as.index.base);
     fputc(',', g->out);
     expression(g, e->as.index.index);
-    if (e->as.index.base_kind == TY_PTR)
+    if (expr_facts(g->prog, g->expansion, e).index_base_kind == TY_PTR)
       fputs(",true", g->out);
     fputc(')', g->out);
     break;
   case EXPR_FIELD:
     if (e->as.field.base->kind == EXPR_IDENT &&
-        !local(g, e->as.field.base->as.ident) &&
+        !expr_facts(g->prog, g->expansion, e->as.field.base).decl_id &&
         module_fn(g, e->as.field.base->as.ident, e->as.field.field))
       forge_emit_module_symbol(g->out, e->as.field.base->as.ident, e->as.field.field);
     else {
@@ -232,7 +255,7 @@ static void expression(JS *g, Expr *e) {
   case EXPR_MOVE: {
     Expr *source = e->as.move_expr;
     if (!source || source->kind != EXPR_IDENT) forge_die("invalid ownership move");
-    size_t slot = local(g, source->as.ident);
+    size_t slot = source->facts.decl_id;
     fputs("__forge.take(", g->out);
     value_name(g, source->as.ident, slot);
     fputc(',', g->out);
@@ -245,11 +268,9 @@ static void expression(JS *g, Expr *e) {
   }
 }
 static void block(JS *g, Block *b) {
-  size_t saved_locals = g->local_count;
   fputs("{\n", g->out);
   g->indent++;
   statements(g, b ? b->first : NULL);
-  g->local_count = saved_locals;
   g->indent--;
   pad(g);
   fputc('}', g->out);
@@ -259,7 +280,7 @@ static void inline_stmt(JS *g, Stmt *s) {
     return;
   if (s->kind == STMT_LET) {
     fputs("let ", g->out);
-    value_name(g, s->as.let.name, g->local_count + 1);
+    value_name(g, s->as.let.name, s->decl_id);
     fputc('=', g->out);
     if (s->as.let.init)
       converted_expression(g, s->as.let.init, s->as.let.type.kind);
@@ -269,13 +290,12 @@ static void inline_stmt(JS *g, Stmt *s) {
             : s->as.let.type.kind == TY_FLOAT ? "0"
                                               : "0n",
             g->out);
-    add_local(g, s->as.let.name, s->as.let.type.kind);
   } else if (s->kind == STMT_ASSIGN) {
-    size_t slot = local(g, s->as.assign.name);
+    size_t slot = s->decl_id;
     value_name(g, s->as.assign.name, slot);
     fputc('=', g->out);
     converted_expression(g, s->as.assign.value,
-                         slot ? g->local_types[slot - 1] : TY_VOID);
+                         s->as.assign.type.kind);
   } else
     forge_die("unsupported for-loop statement in JavaScript backend");
 }
@@ -316,7 +336,6 @@ static void statements(JS *g, Stmt *s) {
       fputc('\n', g->out);
       break;
     case STMT_FOR: {
-      size_t saved_locals = g->local_count;
       fputs("for (", g->out);
       inline_stmt(g, s->as.for_stmt.init);
       fputc(';', g->out);
@@ -325,7 +344,6 @@ static void statements(JS *g, Stmt *s) {
       inline_stmt(g, s->as.for_stmt.step);
       fputs(") ", g->out);
       block(g, s->as.for_stmt.body);
-      g->local_count = saved_locals;
       fputc('\n', g->out);
       break;
     }
@@ -373,21 +391,17 @@ static void statements(JS *g, Stmt *s) {
   }
 }
 static void function(JS *g, FnDecl *fn) {
-  g->local_count = 0;
   g->return_type = fn->ret_type.kind;
-  for (Param *p = fn->params; p; p = p->next)
-    add_local(g, p->name, p->type.kind);
   fputs("function ", g->out);
   if (g->module.len)
     forge_emit_module_symbol(g->out, g->module, fn->name);
   else
     name(g->out, fn->name);
   fputc('(', g->out);
-  size_t slot = 1;
-  for (Param *p = fn->params; p; p = p->next, ++slot) {
+  for (Param *p = fn->params; p; p = p->next) {
     if (p != fn->params)
       fputc(',', g->out);
-    value_name(g, p->name, slot);
+    value_name(g, p->name, p->decl_id);
   }
   fputs(") ", g->out);
   if (fn->is_extern) {
@@ -399,13 +413,12 @@ static void function(JS *g, FnDecl *fn) {
     if (fn->ret_type.kind == TY_FLOAT)
       fputs("Number(", g->out);
     fputs("f(", g->out);
-    slot = 1;
-    for (Param *p = fn->params; p; p = p->next, ++slot) {
+    for (Param *p = fn->params; p; p = p->next) {
       if (p != fn->params)
         fputc(',', g->out);
       if (p->type.kind == TY_FLOAT)
         fputs("Number(", g->out);
-      value_name(g, p->name, slot);
+      value_name(g, p->name, p->decl_id);
       if (p->type.kind == TY_FLOAT)
         fputc(')', g->out);
     }
@@ -416,13 +429,12 @@ static void function(JS *g, FnDecl *fn) {
   } else {
     fputs("{\n", g->out);
     g->indent++;
-    slot = 1;
-    for (Param *p = fn->params; p; p = p->next, ++slot)
+    for (Param *p = fn->params; p; p = p->next)
       if (p->type.kind == TY_FLOAT) {
         pad(g);
-        value_name(g, p->name, slot);
+        value_name(g, p->name, p->decl_id);
         fputs("=Number(", g->out);
-        value_name(g, p->name, slot);
+        value_name(g, p->name, p->decl_id);
         fputs(");\n", g->out);
       }
     statements(g, fn->body.first);
@@ -431,17 +443,16 @@ static void function(JS *g, FnDecl *fn) {
     fputs("}\n\n", g->out);
   }
 }
-void codegen_emit_js(Program *prog, FILE *out) {
-  if (prog->process_count || prog->supervisor_count || prog->library.present ||
-      prog->struct_count)
-    forge_die(
-        "JavaScript backend supports functions, enums, source modules and "
-        "native main; native process/struct declarations are unavailable");
-  JS g = {.out = out, .prog = prog};
-  if (prog->module_count)
-    g.module_functions = forge_calloc_array(prog->module_count, sizeof(*g.module_functions));
-  for (size_t i = 0; i < prog->module_count; i++)
-    g.module_functions[i] = forge_function_index_build(prog->modules[i].functions, prog->modules[i].fn_count);
+static bool imports_module(const Program *prog, const char *module) {
+  ForgeStr name = forge_str(module);
+  for (size_t i = 0; i < prog->import_count; i++)
+    if (forge_str_eq(prog->imports[i], name)) return true;
+  return false;
+}
+
+static void emit_runtime(const Program *prog, FILE *out) {
+  bool strings = imports_module(prog, "strings");
+  bool utf8 = strings || !prog->checked_without_index;
   fputs(
       "\"use strict\";\nconst __forge=(()=>{\n"
       "const wrap=v=>BigInt.asIntN(64,v),numeric=v=>typeof "
@@ -454,34 +465,48 @@ void codegen_emit_js(Program *prog, FILE *out) {
       "wrap(op==='add'?a+b:op==='sub'?a-b:op==='mul'?a*b:op==='div'?a/"
       "b:a%b);}a=Number(a);b=Number(b);return "
       "op==='add'?a+b:op==='sub'?a-b:op==='mul'?a*b:op==='div'?a/b:a%b;};\n"
-      "const bytes=s=>new TextEncoder().encode(s),decode=b=>new "
-      "TextDecoder('utf-8',{fatal:true}).decode(b);\n"
       "const eq=(a,b)=>{a=numeric(a);b=numeric(b);return typeof "
       "a==='number'&&typeof b==='bigint'||typeof a==='bigint'&&typeof "
-      "b==='number'?Number(a)===Number(b):a===b;},i=v=>BigInt(v);\n"
-      "const charAt=(s,n)=>{if(s==null)return -1n;const b=bytes(s),j=Number(n);"
+      "b==='number'?Number(a)===Number(b):a===b;},i=v=>BigInt(v);\n", out);
+  if (utf8) fputs(
+      "let utf8Enc=null,utf8Ref;\n"
+      "const bytes=s=>(utf8Enc||(utf8Enc=new TextEncoder())).encode(s);\n"
+      "const readBytes=s=>{if(typeof s!=='string'||s.length>65536||typeof WeakRef!=='function')return bytes(s);\n"
+      "let cell=utf8Ref&&utf8Ref.deref();if(!cell){cell={};utf8Ref=new WeakRef(cell);}\n"
+      "if(s===cell.key)return cell.value;if(s===cell.previousKey)return cell.previousValue;\n"
+      "let storage=cell.previousStorage,value;if(storage&&cell.previousKey?.length===s.length&&typeof utf8Enc.encodeInto==='function'){\n"
+      "cell.previousKey=undefined;const result=utf8Enc.encodeInto(s,storage);\n"
+      "if(result.read===s.length)value=result.written===storage.length?storage:storage.subarray(0,result.written);}\n"
+      "if(!value)value=storage=bytes(s);cell.previousKey=cell.key;cell.previousValue=cell.value;cell.previousStorage=cell.storage;\n"
+      "cell.key=s;cell.value=value;cell.storage=storage;return value;};\n"
+      "const charAt=(s,n)=>{if(s==null)return -1n;const b=readBytes(s),j=Number(n);"
       "return j<0||j>=b.length?-1n:BigInt(b[j]);};\n"
-      "const index=(s,n,ptr)=>typeof s==='string'||(s==null&&!ptr)?charAt(s,n):s[Number(n)];\n"
-      "const cbytes=s=>{s=s==null?'':s;const end=s.indexOf(String.fromCharCode(0));return bytes(end<0?s:s.slice(0,end));};\n"
+      "const index=(s,n,ptr)=>typeof s==='string'||(s==null&&!ptr)?charAt(s,n):s[Number(n)];\n", out);
+  if (strings) fputs(
+      "const decode=b=>new TextDecoder('utf-8',{fatal:true}).decode(b),cbytes=s=>{s=s==null?'':s;const end=s.indexOf(String.fromCharCode(0));return bytes(end<0?s:s.slice(0,end));};\n"
       "const handles=new Map();let next=1n;const store=v=>{const h=next++;handles.set(h,v);return h;};\n"
       "const view=h=>handles.get(h),builder=h=>{const b=handles.get(h);return b&&b.kind==='builder'?b:null;};\n"
       "const reserve=(b,n)=>{if(n<=b.data.length)return;let cap=Math.max(64,b.data.length);while(cap<n)cap*=2;const d=new Uint8Array(cap);d.set(b.data.subarray(0,b.len));b.data=d;};\n"
       "const range=(v,a,n)=>{if(!v||v.kind!=='view'||a<0n||n<0n)return null;const size=BigInt(v.data.length),from=a<size?a:size,left=size-from;return [Number(from),Number(n<left?n:left)];};\n"
-      "const appendBytes=(h,d)=>{const b=builder(h);if(!b)return 0n;reserve(b,b.len+d.length);b.data.set(d,b.len);b.len+=d.length;return h;};\n"
+      "const appendBytes=(h,d)=>{const b=builder(h);if(!b)return 0n;reserve(b,b.len+d.length);b.data.set(d,b.len);b.len+=d.length;return h;};\n", out);
+  fputs(
       "return {take:value=>value,add:(a,b)=>typeof a==='string'&&typeof "
       "b==='string'?a+b:arithmetic(a,b,'add'),sub:(a,b)=>arithmetic(a,b,'sub'),"
       "mul:(a,b)=>arithmetic(a,b,'mul'),div:(a,b)=>arithmetic(a,b,'div'),mod:("
       "a,b)=>arithmetic(a,b,'mod'),eq,ne:(a,b)=>!eq(a,b),lt:(a,b)=>a<b,le:(a,b)"
-      "=>a<=b,gt:(a,b)=>a>b,ge:(a,b)=>a>=b,index,println:(...v)=>console.log(v."
-      "map(x=>typeof x==='boolean'?(x?'1':'0'):String(x)).join('')),\n"
-      "fr_str_len:s=>i(bytes(s).length),fr_str_concat:(a,b)=>a+b,fr_str_eq:(a,"
+      "=>a<=b,gt:(a,b)=>a>b,ge:(a,b)=>a>=b,", out);
+  if (utf8) fputs("index,", out);
+  fputs("println:(...v)=>console.log(v."
+      "map(x=>typeof x==='boolean'?(x?'1':'0'):String(x)).join('')),\n", out);
+  if (strings) fputs(
+      "fr_str_len:s=>i(readBytes(s).length),fr_str_concat:(a,b)=>a+b,fr_str_eq:(a,"
       "b)=>i(a===b),fr_str_sub:(s,a,n)=>{if(a<0n||n<0n)return null;return "
-      "decode(bytes(s).slice(Number(a),Number(a+n)));},fr_str_contains:(s,x)=>"
+      "decode(readBytes(s).slice(Number(a),Number(a+n)));},fr_str_contains:(s,x)=>"
       "i(s.includes(x)),fr_str_trim:s=>s.trim(),fr_str_char_at:charAt,fr_str_"
       "append:(s,c)=>{if(c<0n||c>127n)throw new RangeError('JavaScript strings "
       "require valid UTF-8');return "
       "s+String.fromCharCode(Number(c));},fr_str_append_str:(s,t)=>s+t,fr_str_"
-      "from_int:String,fr_str_arena_reset:()=>{handles.clear();return 0n;},\n"
+      "from_int:String,fr_str_arena_reset:()=>{handles.clear();const c=utf8Ref&&utf8Ref.deref();if(c)c.key=c.value=c.storage=c.previousKey=c.previousValue=c.previousStorage=null;return 0n;},\n"
       "fr_str_view:s=>store({kind:'view',data:cbytes(s)}),fr_str_view_len:h=>{const v=view(h);return i(v&&v.kind==='view'?v.data.length:0);},\n"
       "fr_str_view_at:(h,n)=>{const v=view(h);return !v||v.kind!=='view'||n<0n||n>=BigInt(v.data.length)?-1n:BigInt(v.data[Number(n)]);},\n"
       "fr_str_view_sub:(h,a,n)=>{const v=view(h),r=range(v,a,n);return r?decode(v.data.subarray(r[0],r[0]+r[1])):null;},\n"
@@ -494,20 +519,39 @@ void codegen_emit_js(Program *prog, FILE *out) {
       "fr_str_builder_append_view:(h,vh,a,n)=>{const v=view(vh),r=range(v,a,n);return r?appendBytes(h,v.data.subarray(r[0],r[0]+r[1])):0n;},\n"
       "fr_str_builder_char:(h,c)=>{const b=builder(h);if(!b||c<=0n||c>255n)return 0n;reserve(b,b.len+1);b.data[b.len++]=Number(c);return h;},\n"
       "fr_str_builder_finish:h=>{const b=builder(h);return b?decode(b.data.subarray(0,b.len)):null;},"
-      "fr_str_builder_finish_take:h=>{const b=builder(h);if(!b)return null;const s=decode(b.data.subarray(0,b.len));b.data=new Uint8Array(0);b.len=0;return s;},\n"
+      "fr_str_builder_finish_take:h=>{const b=builder(h);if(!b)return null;const s=decode(b.data.subarray(0,b.len));b.data=new Uint8Array(0);b.len=0;return s;},\n", out);
+  if (imports_module(prog, "math")) fputs(
       "fr_abs_i:x=>{x=numeric(x);return x<0n?wrap(-x):x;},fr_abs_f:x=>Math.abs(Number(x)),fr_min_i:(a,b)=>a<b?a:b,fr_max_"
       "i:(a,b)=>a>b?a:b,fr_clamp_i:(x,a,b)=>x<a?a:x>b?b:x,fr_pow_i:(a,b)=>{a=numeric(a);b=numeric(b);if("
       "b<0n)return 0n;let "
       "r=1n;while(b>0n){if(b&1n)r=wrap(r*a);a=wrap(a*a);b>>=1n;}return "
-      "r;},fr_time_now_ms:()=>i(Date.now()),\n"
+      "r;},", out);
+  if (imports_module(prog, "time")) fputs("fr_time_now_ms:()=>i(Date.now()),\n", out);
+  if (imports_module(prog, "json")) fputs(
       "fr_json_get_string:(s,k)=>{const v=JSON.parse(s)[k];return typeof "
       "v==='string'?v:'';},fr_json_get_int:(s,k)=>{const "
       "v=JSON.parse(s)[k];if(!Number.isSafeInteger(v))throw new "
       "RangeError('Use the lossless browser JSON module');return "
       "i(v);},fr_json_stringify_str:(k,v)=>JSON.stringify({[k]:v}),fr_json_"
-      "stringify_int:(k,v)=>'{'+JSON.stringify(k)+':'+String(v)+'}'};})();\n",
-      out);
+      "stringify_int:(k,v)=>'{'+JSON.stringify(k)+':'+String(v)+'}'", out);
+  fputs("};})();\n", out);
+}
+
+void codegen_emit_js(Program *prog, FILE *out) {
+  if (prog->process_count || prog->supervisor_count || prog->library.present ||
+      prog->struct_count)
+    forge_die(
+        "JavaScript backend supports functions, enums, source modules and "
+        "native main; native process/struct declarations are unavailable");
+  JS g = {.out = out, .prog = prog};
+  forge_std_lookup_init(&g.std, prog->imports, prog->import_count);
+  if (prog->module_count)
+    g.module_functions = forge_calloc_array(prog->module_count, sizeof(*g.module_functions));
+  for (size_t i = 0; i < prog->module_count; i++)
+    g.module_functions[i] = forge_function_index_build(prog->modules[i].functions, prog->modules[i].fn_count);
+  emit_runtime(prog, out);
   for (size_t i = 0; i < prog->const_count; i++) {
+    if (prog->consts[i].value->kind > EXPR_STRING) continue;
     fputs("const ", out);
     name(out, prog->consts[i].name);
     fputc('=', out);
@@ -534,7 +578,6 @@ void codegen_emit_js(Program *prog, FILE *out) {
       function(&g, &prog->modules[i].functions[j]);
   }
   g.module = forge_str("");
-  g.local_count=0;
   g.return_type=TY_INT;
   for (size_t i = 0; i < prog->native_count; i++)
     if (forge_str_eq(prog->natives[i].name, forge_str("main"))) {
@@ -545,4 +588,5 @@ void codegen_emit_js(Program *prog, FILE *out) {
   for (size_t i = 0; i < prog->module_count; i++)
     forge_function_index_free(&g.module_functions[i]);
   free(g.module_functions);
+  forge_std_lookup_free(&g.std);
 }

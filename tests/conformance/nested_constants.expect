@@ -1,0 +1,7 @@
+targets: native js
+skip: fg
+skip-reason: Self-hosted constants resolve in global scope.
+exit: 0
+stdout:
+10
+1

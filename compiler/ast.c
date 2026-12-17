@@ -75,7 +75,7 @@ Expr *expr_binary(BinOp op, Expr *l, Expr *r) {
                (r->type.kind == TY_INT || r->type.kind == TY_FLOAT)) {
         e->type = forge_type_float();
     } else {
-        /* Identifiers/calls are unresolved until codegen. Do not claim that
+        /* Identifiers/calls are unresolved until semantic analysis. Do not claim that
          * an arithmetic result has its left operand's type. */
         e->type = forge_type_void();
     }
@@ -150,8 +150,8 @@ static Stmt *stmt_new(int kind) {
 
 Stmt *stmt_let(bool mut, bool owned, ForgeStr name, ForgeType ty, Expr *init) {
     Stmt *s = stmt_new(STMT_LET);
-    s->as.let.mutable_ = mut;
-    s->as.let.owned_ = owned;
+    s->let_flags.mutable_ = mut;
+    s->let_flags.owned_ = owned;
     s->as.let.name = name;
     s->as.let.type = ty;
     s->as.let.init = init;
@@ -353,6 +353,8 @@ static void free_params(Param *p) {
 }
 
 void program_free(Program *p) {
+    for (size_t i = 0; i < p->expansion_count; ++i) free(p->expansions[i].nodes);
+    free(p->expansions);
     for (size_t i = 0; i < p->source_count; i++) {
         free(p->source_files[i]->path);
         free(p->source_files[i]);

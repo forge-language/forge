@@ -77,6 +77,7 @@ static Expr *fold_binary(Expr *e) {
     }
     free(l);
     free(r);
+    /* Keep the node and its facts; literal types are context independent. */
     e->kind = kind;
     if (kind == EXPR_INT) { e->type = forge_type_int(); e->as.int_val = iv; }
     else if (kind == EXPR_FLOAT) { e->type = forge_type_float(); e->as.float_val = fv; }
@@ -87,10 +88,11 @@ static Expr *fold_binary(Expr *e) {
 static Expr *simplify_binary(Expr *e) {
     Expr *l = e->as.binary.left, *r = e->as.binary.right;
     BinOp op = e->as.binary.op;
-    /* Types of identifiers and calls are unresolved here. Restrict identity
+    /* Returning the surviving child preserves its binding and expansion facts.
+     * Shared initializer nodes retain their original slots. Restrict identity
      * rules to known ints, so float promotion and signed zero are preserved.
      * Do not simplify x * 0: evaluating x may have side effects. */
-    if (l->type.kind == TY_INT && r->type.kind == TY_INT) {
+    if (!e->facts.native_generic && l->type.kind == TY_INT && r->type.kind == TY_INT) {
         if ((op == BIN_ADD && l->kind == EXPR_INT && l->as.int_val == 0) ||
             (op == BIN_MUL && l->kind == EXPR_INT && l->as.int_val == 1)) {
             r->span = e->span;

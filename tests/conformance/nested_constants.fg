@@ -1,0 +1,9 @@
+const A = x + 1;
+const B = A * 2;
+fn integer(): int { let x: int = 4; return B; }
+fn floating(): float { let x: float = 2.25; return B; }
+native main {
+    println(integer());
+    println(floating() == 6.5);
+    return 0;
+}

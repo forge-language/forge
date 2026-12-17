@@ -44,10 +44,35 @@ typedef struct Stmt Stmt;
 typedef struct Block Block;
 typedef struct Param Param;
 
-struct Expr {
-    SourceSpan span, focus;
-    ExprKind kind;
+/* Node and focus offsets refer to the same source, including when a pipe
+ * expression extends the enclosing span towards the start of the file. */
+typedef struct SourceOffsets {
+    size_t start, end;
+} SourceOffsets;
+
+typedef struct {
     ForgeType type;
+    uint32_t decl_id, expansion_id;
+    ForgeTypeKind index_base_kind;
+    bool native_generic; /* A host string-index macro can change the C result type. */
+} ExprFacts;
+
+typedef struct {
+    ExprFacts *nodes;
+    size_t count, capacity;
+    uint32_t canonical;
+} ConstExpansion;
+
+struct Expr {
+    SourceSpan span;
+    SourceOffsets focus;
+    ExprKind kind;
+    bool has_focus;
+    union {
+        ExprFacts facts;
+        struct { ForgeType type; };
+    };
+    size_t fact_slot; /* Stable within the owning constant initializer. */
     union {
         int64_t int_val;
         double float_val;
@@ -63,6 +88,8 @@ struct Expr {
             ForgeStr name;
             Expr **args;
             size_t arg_count;
+            const char *implicit_io_target; /* SDK symbol selected for a scalar print call. */
+            bool calls_declaration;
         } call;
         struct {
             ForgeStr module;
@@ -73,7 +100,6 @@ struct Expr {
         struct {
             Expr *base;
             Expr *index;
-            ForgeTypeKind base_kind;
         } index;
         struct {
             Expr *base;
@@ -83,8 +109,15 @@ struct Expr {
     } as;
 };
 
+static inline bool expr_is_builtin_println(const Expr *e) {
+    return e && e->kind == EXPR_CALL && !e->as.call.calls_declaration &&
+           forge_str_eq(e->as.call.name, forge_str("println"));
+}
+
 struct Stmt {
-    SourceSpan span, focus;
+    uint32_t decl_id;
+    SourceSpan span;
+    SourceOffsets focus;
     enum {
         STMT_LET,
         STMT_EXPR,
@@ -102,11 +135,14 @@ struct Stmt {
         STMT_AWAIT,
         STMT_MATCH
     } kind;
+    bool has_focus;
+    struct {
+        bool mutable_;
+        bool owned_;
+        bool borrowed_;
+    } let_flags;
     union {
         struct {
-            bool mutable_;
-            bool owned_;
-            bool borrowed_;
             ForgeStr name;
             ForgeType type;
             Expr *init;
@@ -142,6 +178,7 @@ struct Stmt {
         struct {
             ForgeStr name;
             Expr *value;
+            ForgeType type;
         } assign;
         Expr *await_expr;
         Block *block;
@@ -152,6 +189,26 @@ struct Stmt {
     } as;
     Stmt *next;
 };
+
+static inline void expr_set_focus(Expr *e, SourceSpan focus) {
+    e->has_focus = focus.file != NULL;
+    e->focus = (SourceOffsets){focus.start, focus.end};
+    if (!e->span.file) e->span.file = focus.file;
+}
+
+static inline void stmt_set_focus(Stmt *s, SourceSpan focus) {
+    s->has_focus = focus.file != NULL;
+    s->focus = (SourceOffsets){focus.start, focus.end};
+    if (!s->span.file) s->span.file = focus.file;
+}
+
+static inline SourceSpan expr_diagnostic_span(const Expr *e) {
+    return e->has_focus ? (SourceSpan){e->span.file, e->focus.start, e->focus.end} : e->span;
+}
+
+static inline SourceSpan stmt_diagnostic_span(const Stmt *s) {
+    return s->has_focus ? (SourceSpan){s->span.file, s->focus.start, s->focus.end} : s->span;
+}
 
 struct Block {
     Stmt *first;
@@ -176,6 +233,7 @@ struct Param {
     ForgeStr name;
     ForgeType type;
     Param *next;
+    uint32_t decl_id;
 };
 
 typedef struct Field {
@@ -224,7 +282,14 @@ typedef struct {
     Block *on_receive;
     Param receive_param;
     bool has_receive;
+    /* Set bits prove that every coroutine in the group is receive-free.
+     * Unchecked groups and collisions retain the full lowering pass. */
+    uint32_t receive_free_groups;
 } ProcessDecl;
+
+static inline uint32_t forge_coro_group_bit(size_t index) {
+    return UINT32_C(1) << (index % 32);
+}
 
 typedef struct {
     ForgeStr name;
@@ -256,6 +321,8 @@ typedef struct {
 } FileModule;
 
 typedef struct {
+    ConstExpansion *expansions;
+    size_t expansion_count, expansion_capacity;
     SourceFile **source_files;
     size_t source_count;
     ForgeStr *imports;
@@ -268,6 +335,8 @@ typedef struct {
     StructDecl *structs;
     size_t struct_count;
     bool needs_string_index, needs_opaque_index;
+    /* Unchecked programs retain the JavaScript index helper. */
+    bool checked_without_index;
     EnumDecl *enums;
     size_t enum_count;
     ProcessDecl *processes;
@@ -281,6 +350,13 @@ typedef struct {
     ConstDecl *consts;
     size_t const_count;
 } Program;
+
+static inline ExprFacts expr_facts(const Program *p, uint32_t expansion, const Expr *e) {
+    if (!expansion || e->kind <= EXPR_STRING) return e->facts;
+    const ConstExpansion *table = &p->expansions[expansion - 1];
+    if (table->canonical) table = &p->expansions[table->canonical - 1];
+    return table->nodes[e->fact_slot];
+}
 
 ForgeType forge_type_void(void);
 ForgeType forge_type_int(void);

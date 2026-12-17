@@ -36,19 +36,21 @@ typedef struct {
     bool in_frame;
 } CoroSlot;
 
+
 typedef struct {
     FILE *out;
     int indent;
     Program *prog;
     const char *state_prefix;
-    struct ForgeLocal { ForgeStr name; ForgeType type; size_t coro_slot; } *locals;
+    struct ForgeLocal { ForgeStr name; size_t coro_slot; } *locals;
     size_t local_count;
     size_t local_cap;
     ForgeLocalIndex local_index;
-    ForgeStr *imports;
-    size_t import_count;
+    ForgeStdLookup std;
     CgMap fn_map;      /* (module, name) -> FnDecl*  */
     CgMap const_map;   /* ("", name)      -> ConstDecl* */
+    CgMap process_map;
+    size_t process_probes;
     CgMap capture_structs; /* Built on first aggregate capture. */
     size_t move_temp;
     char private_prefix[sizeof(size_t) * CHAR_BIT + 24];
@@ -70,6 +72,7 @@ typedef struct {
     ForgeStr safe_view_at_index;
     struct { ForgeStr parameter; char name[64]; } invariant_mods[8];
     size_t invariant_mod_count;
+    uint32_t expansion;
 } Codegen;
 _Static_assert(offsetof(struct ForgeLocal, name) == 0, "local index requires a leading name");
 
@@ -120,6 +123,7 @@ static uint64_t cg_key_hash(ForgeStr module, ForgeStr name) {
 }
 
 static void cg_map_init(CgMap *m, size_t expected) {
+    if (!expected) return;
     size_t maximum = SIZE_MAX / sizeof(CgSlot);
     if (expected > (maximum - 1) / 2) forge_die("too many codegen symbols");
     size_t needed = expected * 2 + 1;
@@ -282,8 +286,22 @@ static ConstDecl *cg_find_const(Codegen *cg, ForgeStr name) {
     return (ConstDecl *)cg_map_get(&cg->const_map, forge_str(""), name);
 }
 
-static int cg_lookup_const(Codegen *cg, ForgeStr name) {
-    return cg_find_const(cg, name) != NULL;
+static ProcessDecl *find_process(Codegen *cg, ForgeStr name) {
+    ProcessDecl *processes = cg->prog->processes;
+    size_t count = cg->prog->process_count;
+    ForgeStr scope = forge_str("");
+    if (!cg->process_map.cap) {
+        if (count <= 32 || cg->process_probes / 4 < count) {
+            size_t i = 0;
+            while (i < count && !forge_str_eq(processes[i].name, name)) i++;
+            if (count > 32) cg->process_probes += i + (i < count);
+            return i < count ? &processes[i] : NULL;
+        }
+        cg_map_init(&cg->process_map, count);
+        for (size_t i = 0; i < count; i++)
+            cg_map_put(&cg->process_map, scope, processes[i].name, &processes[i]);
+    }
+    return cg_map_get(&cg->process_map, scope, name);
 }
 
 static int cg_is_local(Codegen *cg, ForgeStr name) {
@@ -328,26 +346,26 @@ static void cg_free_symbols(Codegen *cg) {
     free(cg->capture_shapes);
     cg_map_free(&cg->fn_map);
     cg_map_free(&cg->const_map);
+    cg_map_free(&cg->process_map);
     cg_map_free(&cg->capture_structs);
     forge_local_free(&cg->local_index);
+    forge_std_lookup_free(&cg->std);
 }
 
-static void cg_push_local(Codegen *cg, ForgeStr name, ForgeType ty) {
+static void cg_push_local(Codegen *cg, ForgeStr name) {
     cg->locals = forge_array_reserve(cg->locals, cg->local_count,
         &cg->local_cap, sizeof(*cg->locals), 8);
     cg->locals[cg->local_count].name = name;
-    cg->locals[cg->local_count].type = ty;
     cg->local_count++;
     forge_local_push(&cg->local_index, name);
 }
 
 static void cg_push_params(Codegen *cg, Param *params) {
-    for (Param *p = params; p; p = p->next) cg_push_local(cg, p->name, p->type);
+    for (Param *p = params; p; p = p->next) cg_push_local(cg, p->name);
 }
 
-static ForgeType cg_lookup_local(Codegen *cg, ForgeStr name) {
-    size_t i = forge_local_find(&cg->local_index, cg->locals, cg->local_count, sizeof(*cg->locals), name);
-    return i == SIZE_MAX ? forge_type_int() : cg->locals[i].type;
+static ForgeTypeKind checked_kind(Codegen *cg, Expr *e) {
+    return expr_facts(cg->prog, cg->expansion, e).type.kind;
 }
 
 /* Automatic temporaries share C's namespace with callable Forge functions. */
@@ -370,6 +388,7 @@ static const char *private_prefix(Codegen *cg) {
             /* The rarer next digit removes at least half the remaining matches. */
             cg->private_prefix[len] = zeros <= ones ? '0' : '1';
             cg->private_prefix[len + 1] = '\0';
+            if (!zeros || !ones) break;
         }
     }
     return cg->private_prefix;
@@ -392,8 +411,11 @@ static void emit_binding(Codegen *cg, ForgeStr name) {
     fprintf(cg->out, "%.*s", (int)name.len, name.data);
 }
 
-static void emit_qualified_symbol(Codegen *cg, ForgeStr module, ForgeStr name) {
-    if (forge_import_is_file_module(cg->prog, module))
+static void emit_qualified_symbol(Codegen *cg, ForgeStr module, ForgeStr name, bool declared) {
+    /* fn_map only gives non-empty qualifiers to file modules and this program's library. */
+    bool declared_file = declared && (!cg->prog->library.present ||
+                                      !forge_str_eq(module, cg->prog->library.name));
+    if (declared_file || forge_import_is_file_module(cg->prog, module))
         emit_module_symbol(cg, module, name);
     else
         emit_library_symbol(cg->out, module, name);
@@ -415,7 +437,7 @@ static bool emit_callback_argument(Codegen *cg, Expr *arg, Param *param) {
     } else return false;
     if (param && param->type.kind == TY_INT) fputs("(int64_t)(intptr_t)", cg->out);
     if (param && param->type.kind == TY_PTR) fputs("(void *)", cg->out);
-    if (module.len) emit_qualified_symbol(cg, module, name);
+    if (module.len) emit_qualified_symbol(cg, module, name, true);
     else emit_fn_c_symbol(cg, name, cg_lookup_fn(cg, name));
     return true;
 }
@@ -428,39 +450,6 @@ static void emit_call_arguments(Codegen *cg, Expr **args, size_t count, FnDecl *
         if (param) param = param->next;
     }
 }
-/* The semantic pass does not cache all inferred expression types. Restrict
- * direct arithmetic lowering to expressions whose integer type is explicit. */
-static bool cg_expr_known_int(Codegen *cg, Expr *e) {
-    if (!e) return false;
-    switch (e->kind) {
-    case EXPR_RECV: return e->type.kind == TY_INT;
-    case EXPR_INT: case EXPR_BOOL: case EXPR_INDEX:
-        return true;
-    case EXPR_IDENT: {
-        if (cg_is_local(cg, e->as.ident)) {
-            ForgeTypeKind kind = cg_lookup_local(cg, e->as.ident).kind;
-            return kind == TY_INT || kind == TY_BOOL;
-        }
-        ConstDecl *constant = cg_find_const(cg, e->as.ident);
-        return constant && constant->value &&
-               (constant->value->kind == EXPR_INT || constant->value->kind == EXPR_BOOL);
-    }
-    case EXPR_BINARY:
-        return cg_expr_known_int(cg, e->as.binary.left) &&
-               cg_expr_known_int(cg, e->as.binary.right);
-    case EXPR_CALL: {
-        FnDecl *fn = cg_resolve_fn_ref(cg, e->as.call.name);
-        return fn && (fn->ret_type.kind == TY_INT || fn->ret_type.kind == TY_BOOL);
-    }
-    case EXPR_QUAL_CALL: {
-        FnDecl *fn = lookup_module_fn(cg, e->as.qual_call.module, e->as.qual_call.name);
-        return fn && (fn->ret_type.kind == TY_INT || fn->ret_type.kind == TY_BOOL);
-    }
-    default:
-        return e->type.kind == TY_INT || e->type.kind == TY_BOOL;
-    }
-}
-
 static void cg_indent(Codegen *cg) {
     for (int i = 0; i < cg->indent; i++) fputs("    ", cg->out);
 }
@@ -500,29 +489,36 @@ static void c_type_name(FILE *out, ForgeType ty) {
  * misread. Shared by expression strings and const declarations so both paths
  * stay in sync. */
 static void emit_c_string_literal(FILE *out, ForgeStr s) {
-    fputc('"', out);
-    for (size_t i = 0; i < s.len; i++) {
+    static const char escapes[128] = {
+        ['"'] = '"', ['\\'] = '\\', ['?'] = '?', /* avoid C trigraphs */
+        ['\n'] = 'n', ['\t'] = 't', ['\r'] = 'r', ['\a'] = 'a',
+        ['\b'] = 'b', ['\f'] = 'f', ['\v'] = 'v'
+    };
+    char buffer[256];
+    size_t used = 0;
+    buffer[used++] = '"';
+    for (size_t i = 0; i < s.len; ++i) {
+        /* Reserve room for a four-byte octal escape and the closing quote. */
+        if (used > sizeof(buffer) - 5) {
+            fwrite(buffer, 1, used, out);
+            used = 0;
+        }
         unsigned char c = (unsigned char)s.data[i];
-        switch (c) {
-        case '"': fputs("\\\"", out); break;
-        case '\\': fputs("\\\\", out); break;
-        case '\n': fputs("\\n", out); break;
-        case '\t': fputs("\\t", out); break;
-        case '\r': fputs("\\r", out); break;
-        case '\a': fputs("\\a", out); break;
-        case '\b': fputs("\\b", out); break;
-        case '\f': fputs("\\f", out); break;
-        case '\v': fputs("\\v", out); break;
-        case '?': fputs("\\?", out); break; /* defeats trigraphs */
-        default:
-            /* Octal (never more than 3 digits) rather than \x, which would
-             * greedily swallow a following hex digit. */
-            if (c < 0x20 || c >= 0x7f) fprintf(out, "\\%03o", c);
-            else fputc((char)c, out);
-            break;
+        if (c < sizeof(escapes) && escapes[c]) {
+            buffer[used++] = '\\';
+            buffer[used++] = escapes[c];
+        } else if (c < 0x20 || c >= 0x7f) {
+            /* Three octal digits keep a following digit in its own character. */
+            buffer[used++] = '\\';
+            buffer[used++] = (char)('0' + (c >> 6));
+            buffer[used++] = (char)('0' + ((c >> 3) & 7));
+            buffer[used++] = (char)('0' + (c & 7));
+        } else {
+            buffer[used++] = (char)c;
         }
     }
-    fputc('"', out);
+    buffer[used++] = '"';
+    fwrite(buffer, 1, used, out);
 }
 
 static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro);
@@ -561,13 +557,22 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
     case EXPR_STRING:
         emit_c_string_literal(cg->out, e->as.string_val);
         break;
-    case EXPR_IDENT:
-        if (!cg_is_local(cg, e->as.ident) && cg_lookup_const(cg, e->as.ident)) {
-            fprintf(cg->out, "forge_const_%.*s", (int)e->as.ident.len, e->as.ident.data);
-            break;
+    case EXPR_IDENT: {
+        ExprFacts facts = expr_facts(cg->prog, cg->expansion, e);
+        if (!facts.expansion_id) emit_binding(cg, e->as.ident);
+        else {
+            Expr *value = cg->prog->consts[facts.decl_id - 1].value;
+            if (value->kind <= EXPR_STRING)
+                fprintf(cg->out, "forge_const_%.*s", (int)e->as.ident.len, e->as.ident.data);
+            else {
+                uint32_t parent = cg->expansion;
+                cg->expansion = facts.expansion_id;
+                emit_expr(cg, value);
+                cg->expansion = parent;
+            }
         }
-        emit_binding(cg, e->as.ident);
         break;
+    }
     case EXPR_MOVE:
         if (e->as.move_expr && e->as.move_expr->kind == EXPR_IDENT) {
             ForgeStr name = e->as.move_expr->as.ident;
@@ -583,6 +588,8 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
         }
         break;
     case EXPR_BINARY: {
+        ExprFacts facts = expr_facts(cg->prog, cg->expansion, e);
+        ForgeTypeKind arithmetic = facts.native_generic ? TY_VOID : facts.type.kind;
         Expr *mersenne_value;
         int64_t mersenne_multiplier, mersenne_modulus, mersenne_addend;
         unsigned mersenne_shift;
@@ -601,13 +608,12 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
                         mersenne_shift);
             break;
         }
-        if (e->as.binary.op == BIN_MOD &&
-            e->as.binary.right->kind == EXPR_IDENT &&
-            cg_expr_known_int(cg, e->as.binary.left)) {
+        if (e->as.binary.op == BIN_MOD && e->as.binary.right->kind == EXPR_IDENT) {
             bool emitted = false;
             for (size_t i = 0; i < cg->invariant_mod_count; i++) {
                 if (!forge_str_eq(e->as.binary.right->as.ident,
                                   cg->invariant_mods[i].parameter)) continue;
+                if (arithmetic != TY_INT) break;
                 fputs("__forge_mod_invariant(", cg->out);
                 emit_expr(cg, e->as.binary.left);
                 fprintf(cg->out, ", %s)", cg->invariant_mods[i].name);
@@ -632,21 +638,20 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
         case BIN_AND: op = "&&"; break;
         case BIN_OR: op = "||"; break;
         }
-        const char *helper = NULL;
-        switch (e->as.binary.op) {
-        case BIN_ADD: helper = "FORGE_ADD"; break;
-        case BIN_SUB: helper = "FORGE_SUB"; break;
-        case BIN_MUL: helper = "FORGE_MUL"; break;
-        case BIN_DIV: helper = "FORGE_DIV"; break;
-        case BIN_MOD: helper = "FORGE_MOD"; break;
-        default: break;
-        }
-        if (helper) {
+        static const struct { const char *generic, *integer, *floating; } helpers[] = {
+            [BIN_ADD] = {"FORGE_ADD", "__forge_add_i64", "__forge_add_f64"},
+            [BIN_SUB] = {"FORGE_SUB", "__forge_sub_i64", "__forge_sub_f64"},
+            [BIN_MUL] = {"FORGE_MUL", "__forge_mul_i64", "__forge_mul_f64"},
+            [BIN_DIV] = {"FORGE_DIV", "__forge_div_i64", "__forge_div_f64"},
+            [BIN_MOD] = {"FORGE_MOD", "__forge_mod_i64", "FORGE_MOD"},
+        };
+        BinOp operation = e->as.binary.op;
+        if ((unsigned)operation < sizeof(helpers) / sizeof(helpers[0])) {
             Expr *right = e->as.binary.right;
             bool direct_positive_division =
                 (e->as.binary.op == BIN_MOD || e->as.binary.op == BIN_DIV) &&
-                cg_expr_known_int(cg, e->as.binary.left) &&
-                right->kind == EXPR_INT && right->as.int_val > 0;
+                right->kind == EXPR_INT && right->as.int_val > 0 &&
+                arithmetic == TY_INT;
             if (direct_positive_division) {
                 /* A positive divisor cannot trigger Forge's zero or
                  * INT64_MIN/-1 division traps. Let C lower this constant
@@ -657,6 +662,9 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
                 emit_expr(cg, right);
                 fputc(')', cg->out);
             } else {
+                ForgeTypeKind kind = arithmetic;
+                const char *helper = kind == TY_INT ? helpers[operation].integer :
+                                     kind == TY_FLOAT ? helpers[operation].floating : helpers[operation].generic;
                 fprintf(cg->out, "%s(", helper);
                 emit_expr(cg, e->as.binary.left);
                 fputs(", ", cg->out);
@@ -685,15 +693,15 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
             size_t process = cg->process_index;
             if (e->as.call.arg_count == 1) {
                 ForgeStr dest = e->as.call.args[0]->as.ident;
-                for (process = 0; process < cg->prog->process_count; ++process)
-                    if (forge_str_eq(dest, cg->prog->processes[process].name)) break;
-                if (process == cg->prog->process_count) forge_die("unknown process");
+                ProcessDecl *target = find_process(cg, dest);
+                if (!target) forge_die("unknown process");
+                process = (size_t)(target - cg->prog->processes);
             }
             fprintf(cg->out, "((int64_t)(intptr_t)%sp%zu)", private_prefix(cg), process);
             break;
         }
         if (emit_thread_call(cg, name, e->as.call.args, e->as.call.arg_count)) break;
-        const char *mapped_name = forge_std_c_name(name, cg->imports, cg->import_count);
+        const char *mapped_name = forge_std_lookup_c_name(&cg->std, name);
         if (mapped_name && strcmp(mapped_name, "fr_str_view_at") == 0 &&
             cg->safe_view_at_view.len && e->as.call.arg_count == 2 &&
             e->as.call.args[0]->kind == EXPR_IDENT &&
@@ -707,7 +715,7 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
             fputc(')', cg->out);
             break;
         }
-        if (forge_str_eq(name, forge_str("println"))) {
+        if (expr_is_builtin_println(e)) {
             fputs("({ ", cg->out);
             for (size_t i = 0; i < e->as.call.arg_count; i++) {
                 Expr *arg = e->as.call.args[i];
@@ -719,17 +727,20 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
             fputs("fr_println(); })", cg->out);
             break;
         }
-        const char *c_fn = forge_std_c_name(name, cg->imports, cg->import_count);
         FnDecl *mod_fn = cg->current_module.len > 0
                              ? lookup_module_fn(cg, cg->current_module, name)
                              : NULL;
         FnDecl *fn = mod_fn ? mod_fn : cg_lookup_fn(cg, name);
-        if (c_fn) {
-            fprintf(cg->out, "%s(", c_fn);
+        if (!mapped_name && !fn) mapped_name = e->as.call.implicit_io_target;
+        if (mapped_name && strcmp(mapped_name, "fr_str_len") == 0) {
+            fprintf(cg->out, "%stext_len(", private_prefix(cg));
+        } else if (mapped_name && strcmp(mapped_name, "fr_str_char_at") == 0) {
+            fprintf(cg->out, "%stext_byte(", private_prefix(cg));
+        } else if (mapped_name) {
+            fprintf(cg->out, "%s(", mapped_name);
         } else if (fn) {
             emit_fn_c_symbol(cg, name, fn);
             fputc('(', cg->out);
-            e->type = fn->ret_type;
         } else {
             fprintf(cg->out, "%.*s(", (int)name.len, name.data);
         }
@@ -745,16 +756,15 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
         break;
     case EXPR_QUAL_CALL: {
         FnDecl *qfn = lookup_module_fn(cg, e->as.qual_call.module, e->as.qual_call.name);
-        if (qfn) e->type = qfn->ret_type;
-        emit_qualified_symbol(cg, e->as.qual_call.module, e->as.qual_call.name);
+        emit_qualified_symbol(cg, e->as.qual_call.module, e->as.qual_call.name, qfn != NULL);
         fputc('(', cg->out);
         emit_call_arguments(cg, e->as.qual_call.args, e->as.qual_call.arg_count, qfn);
         fputc(')', cg->out);
         break;
     }
     case EXPR_INDEX: {
-        if (e->as.index.base_kind != TY_PTR) {
-            if (e->as.index.base_kind == TY_STRING) fputs("fr_str_char_at(", cg->out);
+        if (expr_facts(cg->prog, cg->expansion, e).index_base_kind != TY_PTR) {
+            if (expr_facts(cg->prog, cg->expansion, e).index_base_kind == TY_STRING) fprintf(cg->out, "%stext_byte(", private_prefix(cg));
             else fprintf(cg->out, "%sindex_opaque(", private_prefix(cg));
             emit_expr(cg, e->as.index.base);
             fputs(", ", cg->out);
@@ -847,15 +857,15 @@ static size_t layout_stmts(CoroLayout *layout, Stmt *s, size_t active) {
     return active;
 }
 
-static void bind_coro_slot(Codegen *cg, ForgeStr name, ForgeType type) {
-    cg_push_local(cg, name, type);
+static void bind_coro_slot(Codegen *cg, ForgeStr name) {
+    cg_push_local(cg, name);
     cg->locals[cg->local_count - 1].coro_slot = cg->next_coro_slot++;
 }
 
 static void emit_coro_let(Codegen *cg, Stmt *s) {
     bool in_frame = cg->coro_slots[cg->next_coro_slot].in_frame;
     if (!s->as.let.init && in_frame) {
-        bind_coro_slot(cg, s->as.let.name, s->as.let.type);
+        bind_coro_slot(cg, s->as.let.name);
         return;
     }
     cg_indent(cg);
@@ -871,7 +881,7 @@ static void emit_coro_let(Codegen *cg, Stmt *s) {
         fputs(" = {0}", cg->out);
     }
     fputs(";\n", cg->out);
-    bind_coro_slot(cg, s->as.let.name, s->as.let.type);
+    bind_coro_slot(cg, s->as.let.name);
 }
 
 static void coro_symbol(Codegen *cg, ForgeStr name, const char *suffix) {
@@ -963,7 +973,7 @@ static void emit_string_captures(Codegen *cg, CoroDecl *coro) {
     const char *prefix = private_prefix(cg);
     fprintf(cg->out, "    static const %scapture_field %sfields[] = {\n", prefix, prefix);
     for (size_t i = 0; i < cg->local_count; ++i) {
-        ForgeType type = cg->locals[i].type;
+        ForgeType type = *cg->coro_slots[i].type;
         size_t strings = capture_shape(cg, type);
         if (!strings) continue;
         count = capture_count_add(count, strings);
@@ -977,7 +987,7 @@ static void emit_string_captures(Codegen *cg, CoroDecl *coro) {
             prefix, prefix, prefix, prefix, prefix, prefix, prefix, count);
 }
 
-static void emit_coro_fn(Codegen *cg, CoroDecl *coro) {
+static void emit_coro_fn(Codegen *cg, CoroDecl *coro, bool checked_without_receive) {
     CoroLayout layout = {0};
     bool captures = false;
     size_t eager = 0;
@@ -987,7 +997,7 @@ static void emit_coro_fn(Codegen *cg, CoroDecl *coro) {
     }
     Stmt *body = coro->body.first;
     while (body && body->kind == STMT_LET && body->as.let.name.data[0] != '!' &&
-           !forge_expr_receives(body->as.let.init)) {
+           (checked_without_receive || !forge_expr_receives(body->as.let.init))) {
         if (body->as.let.type.kind == TY_STRUCT ||
             (body->as.let.init && body->as.let.init->kind != EXPR_STRING))
             captures |= capture_shape(cg, body->as.let.type) != 0 && body->as.let.init;
@@ -995,7 +1005,8 @@ static void emit_coro_fn(Codegen *cg, CoroDecl *coro) {
         body = body->next;
     }
     layout_suspend(&layout, eager);
-    body = forge_lower_coro_receives(&coro->body, body);
+    if (!checked_without_receive)
+        body = forge_lower_coro_receives(&coro->body, body);
     layout_stmts(&layout, body, eager);
     cg->coro_slots = layout.slots;
 
@@ -1033,9 +1044,9 @@ static void emit_coro_fn(Codegen *cg, CoroDecl *coro) {
     fprintf(cg->out, "    switch (fr_coro_step(%scoro)) {\n    default:;\n", prefix);
     cg_begin_function(cg);
     cg->state_prefix = frame_access;
-    for (Param *p = coro->params; p; p = p->next) bind_coro_slot(cg, p->name, p->type);
+    for (Param *p = coro->params; p; p = p->next) bind_coro_slot(cg, p->name);
     for (Stmt *s = coro->body.first; s != body; s = s->next)
-        bind_coro_slot(cg, s->as.let.name, s->as.let.type);
+        bind_coro_slot(cg, s->as.let.name);
     cg->indent = 2;
     char process[sizeof(cg->private_prefix) + 32];
     snprintf(process, sizeof(process), "%sp%zu", prefix, cg->process_index);
@@ -1053,7 +1064,7 @@ static void emit_coro_fn(Codegen *cg, CoroDecl *coro) {
         fprintf(cg->out, "    if (!%sframe) { fprintf(stderr, \"forge: out of memory\\n\"); abort(); }\n", prefix);
         for (Param *p = coro->params; p; p = p->next) {
             fprintf(cg->out, "    %s_v%zu = %sarg%zu;\n", frame_access, cg->next_coro_slot, prefix, cg->next_coro_slot);
-            bind_coro_slot(cg, p->name, p->type);
+            bind_coro_slot(cg, p->name);
         }
         cg->indent = 1;
         for (Stmt *s = coro->body.first; s != body; s = s->next) emit_coro_let(cg, s);
@@ -1329,11 +1340,11 @@ static Stmt *prove_loop_increment(Codegen *cg, Expr *condition, Block *body,
         !increment || increment->kind != STMT_ASSIGN || increment->next) return NULL;
     Expr *left = condition->as.binary.left, *right = condition->as.binary.right;
     if (left->kind != EXPR_IDENT || !cg_is_local(cg, left->as.ident) ||
-        cg_lookup_local(cg, left->as.ident).kind != TY_INT ||
+        checked_kind(cg, left) != TY_INT ||
         !forge_str_eq(increment->as.assign.name, left->as.ident)) return NULL;
     ForgeStr bound = {0};
     if (right->kind == EXPR_IDENT) {
-        if (!cg_is_local(cg, right->as.ident) || cg_lookup_local(cg, right->as.ident).kind != TY_INT) return NULL;
+        if (!cg_is_local(cg, right->as.ident) || checked_kind(cg, right) != TY_INT) return NULL;
         bound = right->as.ident;
     } else if (right->kind != EXPR_INT) return NULL;
     Expr *value = increment->as.assign.value;
@@ -1353,7 +1364,7 @@ static Stmt *prove_loop_increment(Codegen *cg, Expr *condition, Block *body,
 static bool cg_view_accessor_call(Codegen *cg, Expr *e, const char *c_name,
                                   size_t arg_count) {
     if (!e || e->kind != EXPR_CALL || e->as.call.arg_count != arg_count) return false;
-    const char *mapped = forge_std_c_name(e->as.call.name, cg->imports, cg->import_count);
+    const char *mapped = forge_std_lookup_c_name(&cg->std, e->as.call.name);
     return mapped && strcmp(mapped, c_name) == 0;
 }
 
@@ -1472,7 +1483,7 @@ static bool prove_view_at_loop(Codegen *cg, Stmt *block_first, Stmt *loop,
     if (left->kind != EXPR_IDENT || right->kind != EXPR_IDENT) return false;
     ForgeStr index = left->as.ident, bound = right->as.ident, view = {0};
     if (!cg_is_local(cg, index) || !cg_is_local(cg, bound) ||
-        cg_lookup_local(cg, index).kind != TY_INT || cg_lookup_local(cg, bound).kind != TY_INT)
+        checked_kind(cg, left) != TY_INT || checked_kind(cg, right) != TY_INT)
         return false;
     Stmt *index_init = NULL, *bound_init = NULL;
     for (Stmt *s = block_first; s && s != loop; s = s->next) {
@@ -1486,7 +1497,7 @@ static bool prove_view_at_loop(Codegen *cg, Stmt *block_first, Stmt *loop,
         !cg_view_accessor_call(cg, bound_init->as.let.init, "fr_str_view_len", 1) ||
         bound_init->as.let.init->as.call.args[0]->kind != EXPR_IDENT) return false;
     view = bound_init->as.let.init->as.call.args[0]->as.ident;
-    if (!cg_is_local(cg, view) || cg_lookup_local(cg, view).kind != TY_INT) return false;
+    if (!cg_is_local(cg, view) || checked_kind(cg, bound_init->as.let.init->as.call.args[0]) != TY_INT) return false;
 
     bool after_bound = false, after_index_init = false;
     for (Stmt *s = block_first; s && s != loop; s = s->next) {
@@ -1588,15 +1599,38 @@ static bool cg_pure_int_expr(const Expr *e) {
     }
 }
 
-static bool cg_expr_mentions(const Expr *e, ForgeStr name) {
+/* Member names and qualified callees are emitted in separate namespaces. */
+static bool cg_expr_mentions(const Expr *e, ForgeStr name, unsigned depth) {
     if (!e) return false;
+    /* Let the regular emitter report excessive depth without an unbounded prepass. */
+    if (depth >= CG_MAX_DEPTH) return true;
     switch (e->kind) {
-    case EXPR_IDENT: return forge_str_eq(e->as.ident, name);
+    case EXPR_IDENT:
+        return forge_str_eq(e->as.ident, name);
     case EXPR_BINARY:
-        return cg_expr_mentions(e->as.binary.left, name) ||
-               cg_expr_mentions(e->as.binary.right, name);
-    default: return false;
+        return cg_expr_mentions(e->as.binary.left, name, depth + 1) ||
+               cg_expr_mentions(e->as.binary.right, name, depth + 1);
+    case EXPR_CALL:
+    case EXPR_QUAL_CALL: {
+        bool qualified = e->kind == EXPR_QUAL_CALL;
+        if (!qualified && forge_str_eq(e->as.call.name, name)) return true;
+        Expr **args = qualified ? e->as.qual_call.args : e->as.call.args;
+        size_t count = qualified ? e->as.qual_call.arg_count : e->as.call.arg_count;
+        for (size_t i = 0; i < count; ++i)
+            if (cg_expr_mentions(args[i], name, depth + 1)) return true;
+        return false;
     }
+    case EXPR_INDEX:
+        return cg_expr_mentions(e->as.index.base, name, depth + 1) ||
+               cg_expr_mentions(e->as.index.index, name, depth + 1);
+    case EXPR_FIELD:
+        return cg_expr_mentions(e->as.field.base, name, depth + 1);
+    case EXPR_MOVE:
+        return cg_expr_mentions(e->as.move_expr, name, depth + 1);
+    case EXPR_INT: case EXPR_FLOAT: case EXPR_BOOL: case EXPR_STRING: case EXPR_RECV:
+        return false;
+    }
+    return true;
 }
 
 static bool cg_int_range(const Expr *e, CgIntRange *range) {
@@ -1648,7 +1682,7 @@ static bool cg_reserved_scalar(Codegen *cg, Expr *e, ForgeStr builder,
     if (e->kind == EXPR_IDENT)
         return !forge_str_eq(e->as.ident, builder) &&
                (forge_str_eq(e->as.ident, index) ||
-                (cg_is_local(cg, e->as.ident) && cg_lookup_local(cg, e->as.ident).kind == TY_INT));
+                (cg_is_local(cg, e->as.ident) && checked_kind(cg, e) == TY_INT));
     if (e->kind != EXPR_BINARY || e->as.binary.op > BIN_MOD) return false;
     if ((e->as.binary.op == BIN_DIV || e->as.binary.op == BIN_MOD) &&
         (e->as.binary.right->kind != EXPR_INT || e->as.binary.right->as.int_val <= 0)) return false;
@@ -1681,7 +1715,7 @@ static CgReservedBuilderLoop cg_reserved_builder_loop(Codegen *cg, Stmt *binding
         cg_lookup_fn(cg, ctor->as.call.name)) return none;
     Expr *capacity = ctor->as.call.args[0];
     if (capacity->kind != EXPR_IDENT || forge_str_eq(capacity->as.ident, builder) ||
-        !cg_is_local(cg, capacity->as.ident) || cg_lookup_local(cg, capacity->as.ident).kind != TY_INT)
+        !cg_is_local(cg, capacity->as.ident) || checked_kind(cg, capacity) != TY_INT)
         return none;
     Stmt *s = binding->next;
     if (s && s->kind == STMT_IF) {
@@ -1745,11 +1779,11 @@ static bool cg_append_loop_matches(Codegen *cg, ForgeStr text, Stmt *loop,
     if (!call || call->kind != EXPR_CALL || call->as.call.arg_count != 2 ||
         !forge_str_eq(call->as.call.args[0]->kind == EXPR_IDENT ?
                       call->as.call.args[0]->as.ident : (ForgeStr){0}, text)) return false;
-    const char *mapped = forge_std_c_name(call->as.call.name, cg->imports, cg->import_count);
+    const char *mapped = forge_std_lookup_c_name(&cg->std, call->as.call.name);
     if (!mapped || strcmp(mapped, append_name) != 0) return false;
     Expr *byte = call->as.call.args[1];
     CgIntRange byte_range;
-    if (!cg_pure_int_expr(byte) || cg_expr_mentions(byte, text) ||
+    if (!cg_pure_int_expr(byte) || cg_expr_mentions(byte, text, 0) ||
         !cg_int_range(byte, &byte_range) || byte_range.low < 1 || byte_range.high > 127) return false;
 
     Expr *increment = step->as.assign.value;
@@ -1769,7 +1803,7 @@ static Stmt *cg_find_append_loop(Codegen *cg, Stmt *after_let, ForgeStr text) {
         if (s->kind == STMT_WHILE)
             return cg_append_loop_matches(cg, text, s, "fr_str_append") ? s : NULL;
         if (s->kind != STMT_LET || s->as.let.type.kind != TY_INT ||
-            !cg_pure_int_expr(s->as.let.init) || cg_expr_mentions(s->as.let.init, text) ||
+            !cg_pure_int_expr(s->as.let.init) || cg_expr_mentions(s->as.let.init, text, 0) ||
             forge_str_eq(s->as.let.name, text)) return NULL;
         s = s->next;
     }
@@ -1791,7 +1825,7 @@ static bool cg_view_append_int_expr(Codegen *cg, Expr *e, Stmt *first,
         for (Stmt *s = first; s != end; s = s->next)
             if (forge_str_eq(s->as.let.name, e->as.ident)) return true;
         return cg_is_local(cg, e->as.ident) &&
-               cg_lookup_local(cg, e->as.ident).kind == TY_INT;
+               checked_kind(cg, e) == TY_INT;
     }
     if (e->kind != EXPR_BINARY || e->as.binary.op > BIN_MOD) return false;
     return cg_view_append_int_expr(cg, e->as.binary.left, first, end, view, depth + 1) &&
@@ -1813,7 +1847,7 @@ static Stmt *cg_find_view_append_loop(Codegen *cg, Stmt *binding) {
         if (loop->kind != STMT_LET || loop->as.let.type.kind != TY_INT ||
             forge_str_eq(loop->as.let.name, view) || cg_is_local(cg, loop->as.let.name) ||
             !cg_view_append_int_expr(cg, loop->as.let.init, first, loop, view, 0) ||
-            cg_expr_mentions(loop->as.let.init, loop->as.let.name)) return NULL;
+            cg_expr_mentions(loop->as.let.init, loop->as.let.name, 0)) return NULL;
         for (Stmt *pre = first; pre != loop; pre = pre->next)
             if (forge_str_eq(pre->as.let.name, loop->as.let.name)) return NULL;
     }
@@ -1844,7 +1878,7 @@ static Stmt *cg_find_view_append_loop(Codegen *cg, Stmt *binding) {
 
 static void emit_local_type(Codegen *cg, Stmt *s) {
     ForgeType type = s->as.let.type;
-    if (s->as.let.owned_ && type.kind == TY_STRUCT)
+    if (s->let_flags.owned_ && type.kind == TY_STRUCT)
         fprintf(cg->out, "%srecord_%.*s", private_prefix(cg), (int)type.struct_name.len, type.struct_name.data);
     else
         c_type_name(cg->out, type);
@@ -1852,12 +1886,9 @@ static void emit_local_type(Codegen *cg, Stmt *s) {
 
 static void emit_local_let(Codegen *cg, Stmt *s) {
     Expr *init = s->as.let.init;
-    bool moves_shadow = init && init->kind == EXPR_MOVE &&
-        forge_str_eq(init->as.move_expr->as.ident, s->as.let.name);
-    bool borrows_shadow = s->as.let.borrowed_ && init && init->kind == EXPR_IDENT &&
-        forge_str_eq(init->as.ident, s->as.let.name);
+    bool needs_temporary = cg_expr_mentions(init, s->as.let.name, 0);
     char temporary[sizeof(cg->private_prefix) + 32];
-    if (moves_shadow || borrows_shadow) {
+    if (needs_temporary) {
         /* C brings the new name into scope before evaluating its initializer. */
         snprintf(temporary, sizeof(temporary), "%sm%zu", private_prefix(cg), cg->move_temp++);
         cg_indent(cg);
@@ -1866,16 +1897,16 @@ static void emit_local_let(Codegen *cg, Stmt *s) {
         emit_expr(cg, init);
         fputs(";\n", cg->out);
     }
-    cg_push_local(cg, s->as.let.name, s->as.let.type);
     cg_indent(cg);
     emit_local_type(cg, s);
     fprintf(cg->out, " %.*s", (int)s->as.let.name.len, s->as.let.name.data);
     if (s->as.let.init) {
         fputs(" = ", cg->out);
-        if (moves_shadow || borrows_shadow) fputs(temporary, cg->out);
+        if (needs_temporary) fputs(temporary, cg->out);
         else emit_expr(cg, s->as.let.init);
     }
     fputs(";\n", cg->out);
+    cg_push_local(cg, s->as.let.name);
 }
 
 static void emit_append_loop_legacy(Codegen *cg, Stmt *loop,
@@ -2195,8 +2226,8 @@ static bool emit_bounded_mod_pow(Codegen *cg, FnDecl *fn) {
     ForgeStr base = initial->as.binary.left->as.ident, modulus = initial->as.binary.right->as.ident;
     ForgeStr exp = exponent->as.ident;
     if (!cg_is_local(cg, base) || !cg_is_local(cg, modulus) || !cg_is_local(cg, exp) ||
-        cg_lookup_local(cg, base).kind != TY_INT || cg_lookup_local(cg, modulus).kind != TY_INT ||
-        cg_lookup_local(cg, exp).kind != TY_INT) return false;
+        checked_kind(cg, initial->as.binary.left) != TY_INT || checked_kind(cg, initial->as.binary.right) != TY_INT ||
+        checked_kind(cg, exponent) != TY_INT) return false;
     Expr *cond = loop->as.while_stmt.cond;
     if (!cond || cond->kind != EXPR_BINARY || cond->as.binary.op != BIN_GT ||
         !cg_ident_named(cond->as.binary.left, power) || !cg_integer_is(cond->as.binary.right, 0)) return false;
@@ -2326,7 +2357,7 @@ static bool emit_periodic_view_sum(Codegen *cg, FnDecl *fn) {
         cg_resolve_fn_ref(cg, length->as.call.name) ||
         length->as.call.args[0]->kind != EXPR_IDENT) return false;
     ForgeStr view = length->as.call.args[0]->as.ident;
-    if (!cg_is_local(cg, view) || cg_lookup_local(cg, view).kind != TY_INT ||
+    if (!cg_is_local(cg, view) || checked_kind(cg, length->as.call.args[0]) != TY_INT ||
         lets[1]->as.let.init->kind != EXPR_INT || lets[1]->as.let.init->as.int_val != 0 ||
         lets[2]->as.let.init->kind != EXPR_INT || lets[2]->as.let.init->as.int_val != 0 ||
         !cg_ident_named(ret->as.ret, sum)) return false;
@@ -2340,7 +2371,7 @@ static bool emit_periodic_view_sum(Codegen *cg, FnDecl *fn) {
     ForgeStr offset = mod->as.binary.left->as.ident;
     int64_t period = mod->as.binary.right->as.int_val;
     if (period < 1 || period > 32 || !cg_is_local(cg, offset) ||
-        cg_lookup_local(cg, offset).kind != TY_INT) return false;
+        checked_kind(cg, mod->as.binary.left) != TY_INT) return false;
     Expr *cond = loop->as.while_stmt.cond;
     if (!cond || cond->kind != EXPR_BINARY || cond->as.binary.op != BIN_LT ||
         !cg_ident_named(cond->as.binary.left, index) || !cg_ident_named(cond->as.binary.right, n)) return false;
@@ -2414,6 +2445,39 @@ static bool emit_periodic_view_sum(Codegen *cg, FnDecl *fn) {
     cg_line(cg, "%s++; %s++;", names[4], names[7]); cg->indent--; cg_line(cg, "}");
     cg_line(cg, "return __forge_i64_bits(%s);", names[5]);
     cg->indent--; cg_line(cg, "}"); cg->indent--; cg_line(cg, "}");
+    return true;
+}
+
+static bool emit_return_match_switch(Codegen *cg, Stmt *match, const char *proc_var) {
+    MatchArm *previous = NULL;
+    for (MatchArm *arm = match->as.match_stmt.arms; arm; arm = arm->next) {
+        const Stmt *body = arm->body->first;
+        if (!body || body->kind != STMT_RETURN || body->next) return false;
+        if (arm->wildcard) {
+            if (arm->next) return false;
+        } else {
+            if (previous && arm->int_pat <= previous->int_pat) return false;
+            previous = arm;
+        }
+    }
+    if (!previous) return false;
+    cg_indent(cg);
+    fputs("switch ((int64_t)(", cg->out);
+    emit_expr(cg, match->as.match_stmt.scrutinee);
+    fputs(")) {\n", cg->out);
+    for (MatchArm *arm = match->as.match_stmt.arms; arm; arm = arm->next) {
+        if (arm->wildcard) cg_line(cg, "default:");
+        else {
+            cg_indent(cg);
+            fputs("case ", cg->out);
+            emit_c_int_literal(cg->out, arm->int_pat);
+            fputs(":\n", cg->out);
+        }
+        cg->indent++;
+        emit_block_stmts(cg, arm->body->first, proc_var, false);
+        cg->indent--;
+    }
+    cg_line(cg, "}");
     return true;
 }
 
@@ -2637,6 +2701,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
             fputs(";\n", cg->out);
             break;
         case STMT_MATCH: {
+            if (!in_coro && emit_return_match_switch(cg, s, proc_var)) break;
             cg_indent(cg);
             fputs("{\n", cg->out);
             cg->indent++;
@@ -2686,13 +2751,6 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
     cg_leave(cg);
 }
 
-static ProcessDecl *find_process(Program *prog, ForgeStr name) {
-    for (size_t i = 0; i < prog->process_count; i++) {
-        if (forge_str_eq(prog->processes[i].name, name)) return &prog->processes[i];
-    }
-    return NULL;
-}
-
 static void emit_consts(Program *prog, FILE *out) {
     for (size_t i = 0; i < prog->const_count; i++) {
         ConstDecl *c = &prog->consts[i];
@@ -2720,11 +2778,7 @@ static void emit_consts(Program *prog, FILE *out) {
             fputs(";\n", out);
             break;
         default:
-            /* Dropping it silently would leave every `forge_const_NAME`
-             * reference dangling in the generated C. */
-            fprintf(stderr, "forge: const '%.*s' must be an int, float, bool or "
-                            "string literal\n", (int)c->name.len, c->name.data);
-            exit(1);
+            break; /* Nonliteral initializers expand at their checked use sites. */
         }
     }
     if (prog->const_count > 0) fputs("\n", out);
@@ -2975,7 +3029,7 @@ static bool cg_mersenne_modmul(Codegen *cg, Expr *e, Expr **value,
     Expr *factor = product->as.binary.right;
     if (var->kind == EXPR_INT) { Expr *swap = var; var = factor; factor = swap; }
     if (var->kind != EXPR_IDENT || !cg_is_local(cg, var->as.ident) ||
-        cg_lookup_local(cg, var->as.ident).kind != TY_INT ||
+        checked_kind(cg, var) != TY_INT ||
         factor->kind != EXPR_INT || factor->as.int_val <= 0) return false;
 
     uint64_t m = (uint64_t)mod->as.int_val;
@@ -3003,6 +3057,34 @@ static void emit_private_source(Codegen *cg, const char *source) {
         source = marker + strlen("__forge_");
     }
     fputs(source, cg->out);
+}
+
+static void emit_text_read_helpers(Codegen *cg) {
+    bool strings = forge_std_lookup_c_name(&cg->std, forge_str("str_len")) != NULL;
+    if (strings) {
+        emit_private_source(cg,
+            "#if defined(FORGE_STRING_NO_INLINE) || defined(fr_str_len)\n"
+            "#define __forge_text_len(s) fr_str_len((s))\n"
+            "#else\n"
+            "static inline int64_t __forge_text_len(const char *s) {\n"
+            "    return s ? (int64_t)strlen(s) : 0;\n"
+            "}\n#endif\n");
+    }
+    if (strings || cg->prog->needs_string_index) {
+        emit_private_source(cg,
+            "#if defined(FORGE_STRING_NO_INLINE) || defined(fr_str_char_at)\n"
+            "#define __forge_text_byte(s,i) fr_str_char_at((s),(i))\n"
+            "#else\n"
+            "static inline int64_t __forge_text_byte(const char *s, int64_t i) {\n"
+            "    if (!s || i < 0) return -1;\n"
+            "#if defined(__GNUC__) || defined(__clang__)\n"
+            "    if (__builtin_constant_p(i) && i <= 7) {\n"
+            "        for (int64_t j = 0; j <= i; ++j) if (s[j] == 0) return -1;\n"
+            "        return (unsigned char)s[i];\n"
+            "    }\n#endif\n"
+            "    return (uint64_t)i < strlen(s) ? (unsigned char)s[i] : -1;\n"
+            "}\n#endif\n");
+    }
 }
 
 static void emit_index_helpers(Codegen *cg) {
@@ -3201,8 +3283,8 @@ void codegen_emit_library(Program *prog, FILE *out_c, FILE *out_h, const char *r
     fprintf(out_c, "#include \"%s\"\n", runtime_include);
     fputs("#include \"forge/io.h\"\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n", out_c);
     fputs("#include \"forge/ownership.h\"\n", out_c);
-    Codegen cg = { .out = out_c, .prog = prog,
-                   .imports = lib->imports, .import_count = lib->import_count };
+    Codegen cg = { .out = out_c, .prog = prog };
+    forge_std_lookup_init(&cg.std, lib->imports, lib->import_count);
     emit_index_helpers(&cg);
     emit_ownership_helpers(&cg);
     emit_arithmetic_helpers(out_c);
@@ -3211,6 +3293,7 @@ void codegen_emit_library(Program *prog, FILE *out_c, FILE *out_h, const char *r
         if (hdr) fprintf(out_c, "#include \"%s\"\n", hdr);
         else fprintf(out_c, "#include \"%.*s.h\"\n", (int)lib->imports[i].len, lib->imports[i].data);
     }
+    emit_text_read_helpers(&cg);
     emit_print_auto_macro(out_c);
     fputs("\n", out_c);
     if (has_owned_records(prog)) {
@@ -3243,8 +3326,8 @@ void codegen_emit_library(Program *prog, FILE *out_c, FILE *out_h, const char *r
 }
 
 void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
-    Codegen cg = { .out = out, .prog = prog,
-                   .imports = prog->imports, .import_count = prog->import_count };
+    Codegen cg = { .out = out, .prog = prog };
+    forge_std_lookup_init(&cg.std, prog->imports, prog->import_count);
     cg_build_symbols(&cg);
 
     fputs("// Generated by Forge compiler (native backend)\n", out);
@@ -3257,6 +3340,7 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
     emit_arithmetic_helpers(out);
     fputs("#include \"forge/event.h\"\n", out);
     emit_import_headers(prog, out);
+    emit_text_read_helpers(&cg);
     emit_print_auto_macro(out);
     fputs("\n", out);
 
@@ -3298,7 +3382,7 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
             fputs(";\n", out);
         }
         for (size_t j = 0; j < proc->coro_count; j++) {
-            emit_coro_fn(&cg, &proc->coros[j]);
+            emit_coro_fn(&cg, &proc->coros[j], (proc->receive_free_groups & forge_coro_group_bit(j)) != 0);
         }
         if (proc->has_receive) emit_receive_handler(&cg, proc);
     }
@@ -3376,7 +3460,7 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
         return;
     }
 
-    ProcessDecl *entry = find_process(prog, entry_name);
+    ProcessDecl *entry = find_process(&cg, entry_name);
     if (!entry && prog->process_count > 0) entry = &prog->processes[0];
 
     if (!entry) {
@@ -3416,7 +3500,7 @@ void codegen_emit(Program *prog, FILE *out, const char *runtime_include) {
         cg_line(&cg, "if (!sup_%.*s) { fprintf(stderr, \"forge: cannot create supervisor\\n\"); fr_scheduler_destroy(sched); return 1; }",
                 (int)sup->name.len, sup->name.data);
         for (size_t j = 0; j < sup->child_count; j++) {
-            ProcessDecl *child = find_process(prog, sup->children[j]);
+            ProcessDecl *child = find_process(&cg, sup->children[j]);
             if (child) {
                 fprintf(out, "    fr_supervisor_add_child(sup_%.*s, proc_%.*s);\n",
                         (int)sup->name.len, sup->name.data,
