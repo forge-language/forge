@@ -703,7 +703,7 @@ static void emit_expr_inner(Codegen *cg, Expr *e) {
                 if (!target) forge_die("unknown process");
                 process = (size_t)(target - cg->prog->processes);
             }
-            fprintf(cg->out, "((int64_t)(intptr_t)%sp%zu)", private_prefix(cg), process);
+            fprintf(cg->out, "fr_process_handle(%sp%zu)", private_prefix(cg), process);
             break;
         }
         if (emit_thread_call(cg, name, e->as.call.args, e->as.call.arg_count)) break;
@@ -2696,7 +2696,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
         case STMT_SEND:
             cg_indent(cg);
             if (s->as.send.move_) {
-                fprintf(cg->out, "%ssend_owned_string((fr_process_t *)(intptr_t)(", private_prefix(cg));
+                fprintf(cg->out, "%ssend_owned_string((", private_prefix(cg));
                 emit_expr(cg, s->as.send.target);
                 fprintf(cg->out, "), %d, &", s->as.send.tag);
                 if (!s->as.send.value || s->as.send.value->kind != EXPR_IDENT)
@@ -2704,7 +2704,7 @@ static void emit_stmts(Codegen *cg, Stmt *s, const char *proc_var, bool in_coro)
                 emit_binding(cg, s->as.send.value->as.ident);
                 fputs(");\n", cg->out);
             } else {
-                fputs("fr_send((fr_process_t *)(intptr_t)(", cg->out);
+                fputs("fr_send_handle((", cg->out);
                 emit_expr(cg, s->as.send.target);
                 fprintf(cg->out, "), %d, ", s->as.send.tag);
                 emit_expr(cg, s->as.send.value);
@@ -3226,11 +3226,11 @@ static void emit_ownership_helpers(Codegen *cg) {
           "    *source = NULL;\n"
           "    return value;\n"
           "}\n\n"
-          "static inline void __forge_send_owned_string(fr_process_t *dst, int tag, const char **source) {\n"
+          "static inline void __forge_send_owned_string(int64_t dst, int tag, const char **source) {\n"
           "    char *payload = fr_own_clone(*source);\n"
           "    if (*source && !payload) { fputs(\"forge: owned message allocation failed\\n\", stderr); abort(); }\n"
           "    *source = NULL;\n"
-          "    fr_send_move(dst, tag, payload);\n"
+          "    fr_send_handle(dst, tag, 0, payload, payload ? strlen(payload) + 1 : 0);\n"
           "}\n\n");
 }
 

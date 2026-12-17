@@ -28,7 +28,7 @@ int64_t deliver_bytes(int64_t handle, int64_t terminated) {
     char *bytes = malloc(4);
     if (!bytes) abort();
     memcpy(bytes, terminated ? "abc" : "abcd", 4);
-    return fr_send((fr_process_t *)(intptr_t)handle, 7, 0, bytes, 4);
+    return fr_send_handle(handle, 7, 0, bytes, 4);
 }
 #ifdef FAIL_RECV_ALLOCATION
 void *__wrap_fr_arena_alloc(fr_arena_t *arena, size_t bytes, size_t align) {
@@ -37,15 +37,17 @@ void *__wrap_fr_arena_alloc(fr_arena_t *arena, size_t bytes, size_t align) {
 }
 #endif
 int64_t receiver(void) {
-    return (int64_t)(intptr_t)fr_process_create("ownership-test");
+    return fr_process_handle(fr_process_create("ownership-test"));
 }
 int64_t verify_receiver(int64_t handle, const char *expected) {
-    fr_process_t *process = (fr_process_t *)(intptr_t)handle;
+    fr_process_t *process = fr_process_pin(handle);
+    if (!process) return 1;
     fr_msg_t message = {0};
     int result = fr_try_recv(process, &message) && message.owns_payload &&
         message.payload && message.payload_size == strlen(expected) + 1 &&
         strcmp(message.payload, expected) == 0;
     if (message.owns_payload) free(message.payload);
+    fr_process_unpin(handle);
     fr_process_destroy(process);
     return result ? 0 : 1;
 }

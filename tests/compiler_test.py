@@ -1408,7 +1408,7 @@ process main {
         result = self.invoke('--emit-c', '-o', output, self.source)
         self.assertEqual(result.returncode, 0, result.stderr)
         generated = output.read_text()
-        self.assertRegex(generated, r'\(\(int64_t\)\(intptr_t\)\w+p48\);')
+        self.assertRegex(generated, r'fr_process_handle\(\w+p48\);')
         links = [line.strip() for line in generated.splitlines() if 'fr_supervisor_add_child(' in line]
         self.assertEqual(links, ['fr_supervisor_add_child(sup_team, proc_repeat);',
                                  'fr_supervisor_add_child(sup_team, proc_P47);'])
